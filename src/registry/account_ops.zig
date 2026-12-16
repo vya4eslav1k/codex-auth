@@ -2,6 +2,7 @@ const std = @import("std");
 const app_runtime = @import("../core/runtime.zig");
 const account_api = @import("../api/account.zig");
 const me_api = @import("../api/me.zig");
+const vpn_manager = @import("../vpn/manager.zig");
 const common = @import("common.zig");
 const clean = @import("clean.zig");
 
@@ -226,7 +227,15 @@ fn syncActiveApiKeyAccountFromAuth(
         std.log.warn("auth.json missing OPENAI_API_KEY; skipping sync", .{});
         return false;
     };
-    var me = me_api.fetchMeForApiKey(allocator, api_key) catch |err| switch (err) {
+    var vpn_proxy = vpn_manager.ensureIsolatedProxyUrlForApiKeyAlloc(allocator, codex_home, api_key) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            std.log.warn("auth.json API key sync blocked by VPN isolation: {s}", .{@errorName(err)});
+            return false;
+        },
+    };
+    defer if (vpn_proxy) |*vp| vp.deinit(allocator);
+    var me = me_api.fetchMeForApiKeyWithProxy(allocator, api_key, if (vpn_proxy) |vp| vp.proxy_url else null) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             std.log.warn("auth.json API key sync skipped: {s}", .{@errorName(err)});
@@ -237,6 +246,9 @@ fn syncActiveApiKeyAccountFromAuth(
 
     const record_key = try apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
+    if (vpn_proxy) |vp| {
+        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+    }
 
     const matched_index = findAccountIndexByAccountKey(reg, record_key);
     if (matched_index == null) {

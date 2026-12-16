@@ -3,6 +3,7 @@ const types = @import("http_types.zig");
 const child = @import("http_child.zig");
 const executable = @import("http_executable.zig");
 const proxy = @import("http_proxy.zig");
+const app_runtime = @import("../core/runtime.zig");
 
 const HttpResult = types.HttpResult;
 const BatchRequest = types.BatchRequest;
@@ -83,7 +84,17 @@ pub fn runGetJsonCommand(
     access_token: []const u8,
     account_id: []const u8,
 ) !HttpResult {
-    return runCurlGetJsonCommand(allocator, endpoint, access_token, account_id);
+    return runCurlGetJsonCommandWithProxy(allocator, endpoint, access_token, account_id, null);
+}
+
+pub fn runGetJsonCommandWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    access_token: []const u8,
+    account_id: []const u8,
+    explicit_proxy: ?[]const u8,
+) !HttpResult {
+    return runCurlGetJsonCommandWithProxy(allocator, endpoint, access_token, account_id, explicit_proxy);
 }
 
 pub fn runBearerGetJsonCommand(
@@ -91,7 +102,16 @@ pub fn runBearerGetJsonCommand(
     endpoint: []const u8,
     access_token: []const u8,
 ) !HttpResult {
-    return runCurlBearerGetJsonCommand(allocator, endpoint, access_token);
+    return runCurlBearerGetJsonCommandWithProxy(allocator, endpoint, access_token, null);
+}
+
+pub fn runBearerGetJsonCommandWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    access_token: []const u8,
+    explicit_proxy: ?[]const u8,
+) !HttpResult {
+    return runCurlBearerGetJsonCommandWithProxy(allocator, endpoint, access_token, explicit_proxy);
 }
 
 pub fn runGetJsonBatchCommand(
@@ -108,15 +128,16 @@ pub fn ensureCurlExecutableAvailable(allocator: std.mem.Allocator) !void {
     defer allocator.free(curl_executable);
 }
 
-fn runCurlBearerGetJsonCommand(
+fn runCurlBearerGetJsonCommandWithProxy(
     allocator: std.mem.Allocator,
     endpoint: []const u8,
     access_token: []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     const authorization = try allocator.print("Authorization: Bearer {s}", .{access_token});
     defer allocator.free(authorization);
 
-    return try runCurlJsonCommand(allocator, endpoint, &[_][]const u8{authorization});
+    return try runCurlJsonCommandWithProxy(allocator, endpoint, &[_][]const u8{authorization}, explicit_proxy);
 }
 
 pub fn runCurlPostJsonCommand(
@@ -125,6 +146,17 @@ pub fn runCurlPostJsonCommand(
     access_token: []const u8,
     account_id: []const u8,
     body_json: []const u8,
+) !HttpResult {
+    return runCurlPostJsonCommandWithProxy(allocator, endpoint, access_token, account_id, body_json, null);
+}
+
+pub fn runCurlPostJsonCommandWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    access_token: []const u8,
+    account_id: []const u8,
+    body_json: []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     const curl_executable = try resolveCurlExecutableForLaunchAlloc(allocator);
     defer allocator.free(curl_executable);
@@ -140,8 +172,20 @@ pub fn runCurlPostJsonCommand(
 
     var curl_config = std.ArrayList(u8).empty;
     defer curl_config.deinit(allocator);
-    var resolved_proxy = try proxy.resolve(allocator, endpoint);
+    var resolved_proxy: ?proxy.Proxy = null;
     defer if (resolved_proxy) |*value| value.deinit(allocator);
+    var clean_env: ?std.process.Environ.Map = null;
+    defer if (clean_env) |*m| m.deinit();
+
+    if (explicit_proxy) |p_url| {
+        resolved_proxy = .{
+            .url = try allocator.dupe(u8, p_url),
+            .noproxy = try allocator.dupe(u8, ""),
+        };
+        clean_env = try buildCleanProxyEnvMap(allocator);
+    } else {
+        resolved_proxy = try proxy.resolve(allocator, endpoint);
+    }
     try appendCurlConfig(allocator, &curl_config, endpoint, &[_][]const u8{ authorization, account_header, "Content-Type: application/json" }, resolved_proxy);
     try appendCurlConfigLine(allocator, &curl_config, "data", body_json);
 
@@ -150,7 +194,7 @@ pub fn runCurlPostJsonCommand(
         argv.items,
         curl_config.items,
         child_process_timeout_ms_value,
-        null,
+        if (clean_env) |*m| m else null,
         default_max_output_bytes,
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -176,49 +220,67 @@ pub fn runCurlPostJsonCommand(
     };
 }
 
-fn runCurlGetJsonCommand(
+fn runCurlGetJsonCommandWithProxy(
     allocator: std.mem.Allocator,
     endpoint: []const u8,
     access_token: []const u8,
     account_id: []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     const curl_executable = try resolveCurlExecutableForLaunchAlloc(allocator);
     defer allocator.free(curl_executable);
 
-    return runCurlGetJsonCommandWithExecutable(allocator, curl_executable, endpoint, access_token, account_id);
+    return runCurlGetJsonCommandWithExecutableAndProxy(allocator, curl_executable, endpoint, access_token, account_id, explicit_proxy);
 }
 
-fn runCurlGetJsonCommandWithExecutable(
+fn runCurlGetJsonCommandWithExecutableAndProxy(
     allocator: std.mem.Allocator,
     curl_executable: []const u8,
     endpoint: []const u8,
     access_token: []const u8,
     account_id: []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     const authorization = try allocator.print("Authorization: Bearer {s}", .{access_token});
     defer allocator.free(authorization);
     const account_header = try allocator.print("ChatGPT-Account-Id: {s}", .{account_id});
     defer allocator.free(account_header);
 
-    return try runCurlJsonCommandWithExecutable(allocator, curl_executable, endpoint, &[_][]const u8{ authorization, account_header });
+    return try runCurlJsonCommandWithExecutableAndProxy(allocator, curl_executable, endpoint, &[_][]const u8{ authorization, account_header }, explicit_proxy);
 }
 
-fn runCurlJsonCommand(
+fn runCurlJsonCommandWithProxy(
     allocator: std.mem.Allocator,
     endpoint: []const u8,
     headers: []const []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     const curl_executable = try resolveCurlExecutableForLaunchAlloc(allocator);
     defer allocator.free(curl_executable);
 
-    return runCurlJsonCommandWithExecutable(allocator, curl_executable, endpoint, headers);
+    return runCurlJsonCommandWithExecutableAndProxy(allocator, curl_executable, endpoint, headers, explicit_proxy);
 }
 
-fn runCurlJsonCommandWithExecutable(
+fn buildCleanProxyEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var env_map = try app_runtime.getEnvMap(allocator);
+    const strip_keys = [_][]const u8{
+        "HTTP_PROXY", "http_proxy",
+        "HTTPS_PROXY", "https_proxy",
+        "ALL_PROXY", "all_proxy",
+        "NO_PROXY", "no_proxy",
+    };
+    for (strip_keys) |k| {
+        _ = env_map.swapRemove(k);
+    }
+    return env_map;
+}
+
+fn runCurlJsonCommandWithExecutableAndProxy(
     allocator: std.mem.Allocator,
     curl_executable: []const u8,
     endpoint: []const u8,
     headers: []const []const u8,
+    explicit_proxy: ?[]const u8,
 ) !HttpResult {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
@@ -226,8 +288,20 @@ fn runCurlJsonCommandWithExecutable(
 
     var curl_config = std.ArrayList(u8).empty;
     defer curl_config.deinit(allocator);
-    var resolved_proxy = try proxy.resolve(allocator, endpoint);
+    var resolved_proxy: ?proxy.Proxy = null;
     defer if (resolved_proxy) |*value| value.deinit(allocator);
+    var clean_env: ?std.process.Environ.Map = null;
+    defer if (clean_env) |*m| m.deinit();
+
+    if (explicit_proxy) |p_url| {
+        resolved_proxy = .{
+            .url = try allocator.dupe(u8, p_url),
+            .noproxy = try allocator.dupe(u8, ""),
+        };
+        clean_env = try buildCleanProxyEnvMap(allocator);
+    } else {
+        resolved_proxy = try proxy.resolve(allocator, endpoint);
+    }
     try appendCurlConfig(allocator, &curl_config, endpoint, headers, resolved_proxy);
 
     const result = runChildCaptureWithInputAndOutputLimit(
@@ -235,7 +309,7 @@ fn runCurlJsonCommandWithExecutable(
         argv.items,
         curl_config.items,
         child_process_timeout_ms_value,
-        null,
+        if (clean_env) |*m| m else null,
         default_max_output_bytes,
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -374,12 +448,13 @@ fn runCurlBatchItem(
     request: BatchRequest,
     item: *BatchItemResult,
 ) error{Canceled}!void {
-    const result = runCurlGetJsonCommandWithExecutable(
+    const result = runCurlGetJsonCommandWithExecutableAndProxy(
         allocator,
         curl_executable,
         endpoint,
         request.access_token,
         request.account_id,
+        request.proxy_url,
     ) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         item.* = curlBatchErrorItem(allocator, err);

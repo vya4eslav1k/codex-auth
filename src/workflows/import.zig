@@ -2,6 +2,7 @@ const std = @import("std");
 const cli = @import("../cli/root.zig");
 const registry = @import("../registry/root.zig");
 const account_names = @import("account_names.zig");
+const vpn = @import("../vpn/root.zig");
 
 const loadSingleFileImportAuthInfo = account_names.loadSingleFileImportAuthInfo;
 const refreshAccountNamesAfterImport = account_names.refreshAccountNamesAfterImport;
@@ -11,6 +12,12 @@ pub fn handleImport(allocator: std.mem.Allocator, codex_home: []const u8, opts: 
     if (opts.purge) {
         var report = try registry.purgeRegistryFromImportSource(allocator, codex_home, opts.auth_path, opts.alias);
         defer report.deinit(allocator);
+        if (vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+            var reg_after = registry.loadRegistry(allocator, codex_home) catch null;
+            defer if (reg_after) |*r| r.deinit(allocator);
+            const active_key = if (reg_after) |*r| r.active_account_key else null;
+            vpn.manager.syncGatewayAfterRegistryMutation(allocator, codex_home, active_key) catch {};
+        }
         try cli.output.printImportReport(&report);
         if (report.failure != null) return error.ImportFailed;
         return;
@@ -27,14 +34,20 @@ pub fn handleImport(allocator: std.mem.Allocator, codex_home: []const u8, opts: 
         if (report.render_kind == .single_file) {
             var imported_info = try loadSingleFileImportAuthInfo(allocator, opts);
             defer if (imported_info) |*info| info.deinit(allocator);
-            _ = try refreshAccountNamesAfterImport(
-                allocator,
-                &reg,
-                opts.purge,
-                report.render_kind,
-                if (imported_info) |*info| info else null,
-                defaultAccountFetcher,
-            );
+            if (vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+                if (imported_info) |*info| {
+                    _ = account_names.refreshAccountNamesForAuthInfoIsolated(allocator, codex_home, &reg, info) catch {};
+                }
+            } else {
+                _ = try refreshAccountNamesAfterImport(
+                    allocator,
+                    &reg,
+                    opts.purge,
+                    report.render_kind,
+                    if (imported_info) |*info| info else null,
+                    defaultAccountFetcher,
+                );
+            }
         }
         try registry.saveRegistry(allocator, codex_home, &reg);
     }

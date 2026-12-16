@@ -19,6 +19,7 @@ pub const HttpResult = struct {
 pub const BatchRequest = struct {
     access_token: []const u8,
     account_id: []const u8,
+    proxy_url: ?[]const u8 = null,
 };
 
 pub const BatchItemOutcome = enum {

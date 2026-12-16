@@ -7,6 +7,8 @@ const preflight = @import("preflight.zig");
 const query_mod = @import("query.zig");
 const results = @import("results.zig");
 const daemon = @import("codex_daemon.zig");
+const vpn = @import("../vpn/root.zig");
+const io_util = @import("../core/io_util.zig");
 
 const ensureLiveTty = preflight.ensureLiveTty;
 const resolveSwitchQueryLocally = query_mod.resolveSwitchQueryLocally;
@@ -245,13 +247,40 @@ fn activateSelection(
     account_key: []const u8,
     opts: cli.types.SwitchOptions,
 ) !void {
+    // Hermetic VPN isolation (Phase 1): verify & start the target account's static-IP VPN tunnel,
+    // pause Mode-2 gateway routing, and cut previous account's connections BEFORE writing auth.json.
+    var vpn_route: ?vpn.manager.ActiveRouteInfo = vpn.manager.prepareSwitchTransition(allocator, codex_home, account_key) catch |err| {
+        if (!opts.json) {
+            var stderr_io: io_util.Stderr = undefined;
+            stderr_io.init();
+            stderr_io.out().print("VPN isolation blocked switch to {s}: {s}\n", .{ account_key, @errorName(err) }) catch {};
+            stderr_io.out().flush() catch {};
+        }
+        return if (opts.json) printJsonWorkflowError(err) else err;
+    };
+    defer if (vpn_route) |*info| info.deinit(allocator);
+
     registry.activateAccountByKey(allocator, codex_home, reg, account_key) catch |err| {
         return if (opts.json) printJsonMutationError(err) else err;
     };
     registry.saveRegistry(allocator, codex_home, reg) catch |err| {
         return if (opts.json) printJsonMutationError(err) else err;
     };
-    if (!opts.json) try cli.output.printSwitchedAccount(allocator, reg, account_key);
+    if (!opts.json) {
+        try cli.output.printSwitchedAccount(allocator, reg, account_key);
+        if (vpn_route) |*info| {
+            var stdout_io: io_util.Stdout = undefined;
+            stdout_io.init();
+            const out = stdout_io.out();
+            try out.print("VPN: {s} ({s}) | gateway 127.0.0.1:{d}{s}\n", .{
+                if (info.remark.len > 0) info.remark else info.profile_id,
+                info.pinned_egress_ip,
+                info.gateway_port,
+                if (info.failover_triggered) " [failover applied]" else "",
+            });
+            try out.flush();
+        }
+    }
     var client = daemon.Client.init(allocator, codex_home) catch |err| {
         if (err == error.OutOfMemory) return err;
         // A missing executable is only absence when the control socket is
@@ -261,6 +290,10 @@ fn activateSelection(
             (if (try daemon.Client.controlEndpointPresent(codex_home)) .unknown else .not_running)
         else
             .unknown;
+        // Only open the gateway for the new account if no unconfirmed daemon may hold old creds.
+        if (vpn_route != null and outcome == .not_running) {
+            vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
+        }
         cli.output.printCodexDaemonDiagnostic(outcome) catch {};
         if (!opts.json) return;
         var result = results.buildSwitchResult(allocator, reg, account_key, outcome) catch |build_err| return printJsonWorkflowError(build_err);
@@ -273,6 +306,16 @@ fn activateSelection(
         try client.reload()
     else
         try client.ensure(daemon.restart_timeout_ms);
+    // Hermetic VPN isolation (Phase 2): open gateway for the new account AFTER daemon reload/restart
+    // (or when no daemon is running), keeping the gateway paused if reload/restart failed.
+    if (vpn_route != null) {
+        switch (outcome) {
+            .not_running, .reloaded, .restarted, .unsupported => {
+                vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
+            },
+            else => {},
+        }
+    }
     // Best-effort stderr: a closed stderr must not skip JSON emission or
     // replace the restart exit contract with a write error.
     cli.output.printCodexDaemonDiagnostic(outcome) catch {};

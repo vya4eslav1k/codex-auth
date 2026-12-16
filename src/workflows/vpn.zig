@@ -1,0 +1,410 @@
+const std = @import("std");
+const app_runtime = @import("../core/runtime.zig");
+const cli = @import("../cli/root.zig");
+const io_util = @import("../core/io_util.zig");
+const registry = @import("../registry/root.zig");
+const vpn = @import("../vpn/root.zig");
+const query_mod = @import("query.zig");
+
+pub fn handleVpn(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnOptions) !void {
+    switch (opts) {
+        .sync => |sync_opts| try handleSync(allocator, codex_home, sync_opts),
+        .status => |status_opts| try handleStatus(allocator, codex_home, status_opts.json),
+        .bind => |bind_opts| try handleBind(allocator, codex_home, bind_opts),
+        .check => |check_opts| try handleCheck(allocator, codex_home, check_opts.selector),
+        .failover => |fo_opts| try handleFailover(allocator, codex_home, fo_opts.selector, fo_opts.force),
+        .gateway => |gw_opts| try handleGateway(allocator, codex_home, gw_opts),
+        .env => |env_opts| try handleEnv(allocator, codex_home, env_opts.selector),
+        .toggle => |enabled| try handleToggle(allocator, codex_home, enabled),
+    }
+}
+
+fn handleSync(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnSyncOptions) !void {
+    const pull_source: vpn.pull.PullSource = switch (opts.source) {
+        .auto => .auto,
+        .happ => .happ,
+        .hiddify => .hiddify,
+        .file => .file,
+        .url => .url,
+    };
+
+    var summary = try vpn.manager.syncConfigs(allocator, codex_home, .{
+        .source = pull_source,
+        .source_path_or_url = opts.source_path,
+        .config_path = opts.config_path,
+        .limit = opts.limit,
+        .double_check_static = opts.double_check_static,
+        .avoid_default_ip = opts.avoid_default_ip,
+    });
+    defer summary.deinit(allocator);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    try out.print("Synced VPN configs from {s} -> {s}\n", .{ summary.source_label, summary.store_path });
+    try out.print(
+        "Candidates: {d} | Probed: {d} | Added: {d} | Updated: {d} | Failed: {d} | Duplicate IP skipped: {d} | Default IP skipped: {d} | IP drift rejected: {d}\n",
+        .{
+            summary.total_candidates,
+            summary.probed,
+            summary.added,
+            summary.updated,
+            summary.failed,
+            summary.skipped_duplicate_ip,
+            summary.skipped_default_ip,
+            summary.ip_drift_rejected,
+        },
+    );
+    try out.print("Total healthy static-IP profiles available: {d}\n", .{summary.total_healthy_profiles});
+    try out.flush();
+}
+
+fn handleStatus(allocator: std.mem.Allocator, codex_home: []const u8, json_mode: bool) !void {
+    const loaded_opt = try vpn.store.loadStoreForCodexHome(allocator, codex_home);
+    if (loaded_opt == null) {
+        var stdout: io_util.Stdout = undefined;
+        stdout.init();
+        const out = stdout.out();
+        if (json_mode) {
+            try out.writeAll("{\"configured\":false,\"enabled\":false}\n");
+        } else {
+            try out.writeAll("VPN session isolation is not configured yet. Run `codex-auth vpn sync` to pull and verify configs.\n");
+        }
+        try out.flush();
+        return;
+    }
+
+    var loaded = loaded_opt.?;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    const gw_running = vpn.gateway.isGatewayRunning(allocator, codex_home, loaded.store.gateway_port);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+
+    if (json_mode) {
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
+        var jw: std.json.Stringify = .{ .writer = &buf.writer, .options = .{ .whitespace = .indent_2 } };
+        try jw.beginObject();
+        try jw.objectField("configured");
+        try jw.write(true);
+        try jw.objectField("config_path");
+        try jw.write(loaded.path);
+        try jw.objectField("enabled");
+        try jw.write(loaded.store.enabled);
+        try jw.objectField("strict");
+        try jw.write(loaded.store.strict);
+        try jw.objectField("auto_failover");
+        try jw.write(loaded.store.auto_failover);
+        try jw.objectField("gateway_port");
+        try jw.write(loaded.store.gateway_port);
+        try jw.objectField("gateway_running");
+        try jw.write(gw_running);
+        try jw.objectField("profiles_total");
+        try jw.write(loaded.store.profiles.items.len);
+        try jw.objectField("reserve_healthy");
+        try jw.write(loaded.store.reserveCount());
+        try jw.objectField("bindings");
+        try jw.beginArray();
+        for (loaded.store.bindings.items) |*b| {
+            const prof = loaded.store.findProfileByIdConst(b.profile_id);
+            try jw.beginObject();
+            try jw.objectField("account_key");
+            try jw.write(b.account_key);
+            try jw.objectField("profile_id");
+            try jw.write(b.profile_id);
+            try jw.objectField("pinned_egress_ip");
+            try jw.write(b.pinned_egress_ip);
+            try jw.objectField("failover_count");
+            try jw.write(b.failover_count);
+            if (prof) |p| {
+                try jw.objectField("status");
+                try jw.write(p.status.label());
+                try jw.objectField("local_http_port");
+                try jw.write(p.local_http_port);
+                try jw.objectField("tunnel_running");
+                try jw.write(vpn.tunnel.isProfileTunnelRunning(allocator, codex_home, p));
+            }
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+        const encoded = try buf.toOwnedSlice();
+        defer allocator.free(encoded);
+        try out.print("{s}\n", .{encoded});
+        try out.flush();
+        return;
+    }
+
+    try out.print("Config file:    {s}\n", .{loaded.path});
+    try out.print("Isolation:      {s} (strict: {s}, auto-failover: {s})\n", .{
+        if (loaded.store.enabled) "enabled" else "disabled",
+        if (loaded.store.strict) "yes" else "no",
+        if (loaded.store.auto_failover) "yes" else "no",
+    });
+    try out.print("Gateway:        127.0.0.1:{d} ({s})\n", .{
+        loaded.store.gateway_port,
+        if (gw_running) "running" else "stopped",
+    });
+    try out.print("Profiles:       {d} total ({d} healthy unbound reserve)\n", .{
+        loaded.store.profiles.items.len,
+        loaded.store.reserveCount(),
+    });
+
+    if (loaded.store.bindings.items.len > 0) {
+        try out.writeAll("\nSession Bindings:\n");
+        for (loaded.store.bindings.items) |*b| {
+            const prof = loaded.store.findProfileByIdConst(b.profile_id);
+            const status_label = if (prof) |p| p.status.label() else "missing";
+            const port: u16 = if (prof) |p| p.local_http_port else 0;
+            const running = if (prof) |p| vpn.tunnel.isProfileTunnelRunning(allocator, codex_home, p) else false;
+            const remark = if (prof) |p| p.remark else "";
+            try out.print("  {s} -> {s} | IP {s} | port {d} | {s} ({s}) | failovers: {d} | {s}\n", .{
+                b.account_key,
+                b.profile_id,
+                b.pinned_egress_ip,
+                port,
+                status_label,
+                if (running) "up" else "down",
+                b.failover_count,
+                remark,
+            });
+        }
+    }
+    try out.flush();
+}
+
+fn resolveAccountSelectorAlloc(allocator: std.mem.Allocator, codex_home: []const u8, selector: []const u8) ![]u8 {
+    var reg = try registry.loadRegistry(allocator, codex_home);
+    defer reg.deinit(allocator);
+    var res = try query_mod.resolveSwitchQueryLocally(allocator, &reg, selector);
+    defer res.deinit(allocator);
+    return switch (res) {
+        .direct => |key| try allocator.dupe(u8, key),
+        .not_found => error.AccountNotFound,
+        .multiple => error.AmbiguousQuery,
+    };
+}
+
+fn handleBind(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnBindOptions) !void {
+    const account_key = try resolveAccountSelectorAlloc(allocator, codex_home, opts.selector);
+    defer allocator.free(account_key);
+
+    var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    const profile_id = if (opts.profile_id) |pid|
+        try allocator.dupe(u8, pid)
+    else blk: {
+        const idx = loaded.store.findBestAvailableProfileIndex(account_key, null) orelse return error.VpnNoAvailableProfile;
+        break :blk try allocator.dupe(u8, loaded.store.profiles.items[idx].id);
+    };
+    defer allocator.free(profile_id);
+
+    const prof = loaded.store.findProfileById(profile_id) orelse return error.VpnProfileNotFound;
+    try vpn.tunnel.ensureProfileTunnel(allocator, codex_home, prof, true, true);
+
+    const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+    try loaded.store.bindAccount(allocator, account_key, profile_id, now_sec);
+    try vpn.store.saveStore(allocator, loaded.path, &loaded.store);
+
+    var reg = registry.loadRegistry(allocator, codex_home) catch null;
+    defer if (reg) |*r| r.deinit(allocator);
+    const active_key = if (reg) |*r| r.active_account_key else null;
+    if (active_key) |ak| {
+        if (std.mem.eql(u8, ak, account_key)) {
+            try vpn.manager.syncGatewayStateAndReload(allocator, codex_home, &loaded.store, ak, true);
+        }
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    try out.print("Bound {s} -> {s} (pinned IP: {s}, local port: {d})\n", .{
+        account_key,
+        prof.id,
+        prof.pinned_egress_ip,
+        prof.local_http_port,
+    });
+    try out.flush();
+}
+
+fn handleCheck(allocator: std.mem.Allocator, codex_home: []const u8, selector: ?[]const u8) !void {
+    const target_key = if (selector) |sel| try resolveAccountSelectorAlloc(allocator, codex_home, sel) else null;
+    defer if (target_key) |k| allocator.free(k);
+
+    var items = try vpn.manager.checkAccounts(allocator, codex_home, target_key);
+    defer {
+        for (items.items) |*item| item.deinit(allocator);
+        items.deinit(allocator);
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    var any_failed = false;
+    for (items.items) |*item| {
+        if (item.ok) {
+            try out.print("OK   {s} -> {s} (pinned IP {s}, {?d}ms)\n", .{
+                item.account_key,
+                item.profile_id,
+                item.pinned_ip,
+                item.latency_ms,
+            });
+        } else {
+            any_failed = true;
+            try out.print("FAIL {s} -> {s} (pinned IP {s}): {s}\n", .{
+                item.account_key,
+                item.profile_id,
+                item.pinned_ip,
+                item.error_name orelse "Unhealthy",
+            });
+        }
+    }
+    if (items.items.len == 0) {
+        try out.writeAll("No bound sessions to check.\n");
+    }
+    try out.flush();
+    if (any_failed) return error.VpnHealthCheckFailed;
+}
+
+fn handleFailover(allocator: std.mem.Allocator, codex_home: []const u8, selector: ?[]const u8, force: bool) !void {
+    const target_key = if (selector) |sel| try resolveAccountSelectorAlloc(allocator, codex_home, sel) else null;
+    defer if (target_key) |k| allocator.free(k);
+
+    var items = try vpn.manager.failoverAccounts(allocator, codex_home, target_key, force);
+    defer {
+        for (items.items) |*item| item.deinit(allocator);
+        items.deinit(allocator);
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    if (items.items.len == 0) {
+        try out.writeAll("All checked VPN configs are healthy; no failover needed.\n");
+    } else {
+        for (items.items) |*item| {
+            try out.print("Failover {s}: {s} ({s}) -> {s} ({s}) {s}\n", .{
+                item.account_key,
+                item.old_profile_id,
+                item.old_ip,
+                item.new_profile_id,
+                item.new_ip,
+                item.new_remark,
+            });
+        }
+    }
+    try out.flush();
+}
+
+fn handleGateway(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnGatewayOptions) !void {
+    var port: u16 = opts.port orelse vpn.store.default_gateway_port;
+    if (opts.port == null) {
+        var loaded_opt = try vpn.store.loadStoreForCodexHome(allocator, codex_home);
+        if (loaded_opt) |*loaded| {
+            defer allocator.free(loaded.path);
+            defer loaded.store.deinit(allocator);
+            port = loaded.store.gateway_port;
+        }
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+
+    switch (opts.action) {
+        .run_foreground => {
+            try vpn.gateway.runGatewayServer(allocator, codex_home, port);
+        },
+        .start_daemon => {
+            try vpn.gateway.ensureGatewayDaemonRunning(allocator, codex_home, port);
+            try out.print("Hermetic VPN gateway running on 127.0.0.1:{d}\n", .{port});
+            try out.flush();
+        },
+        .stop => {
+            vpn.gateway.stopGateway(allocator, codex_home, port);
+            try out.print("Hermetic VPN gateway stopped (port {d}).\n", .{port});
+            try out.flush();
+        },
+        .status => {
+            const running = vpn.gateway.isGatewayRunning(allocator, codex_home, port);
+            try out.print("Gateway 127.0.0.1:{d}: {s}\n", .{ port, if (running) "running" else "stopped" });
+            try out.flush();
+        },
+    }
+}
+
+fn handleEnv(allocator: std.mem.Allocator, codex_home: []const u8, selector: ?[]const u8) !void {
+    var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+
+    if (selector) |sel| {
+        const account_key = try resolveAccountSelectorAlloc(allocator, codex_home, sel);
+        defer allocator.free(account_key);
+        const proxy_url = (try vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(allocator, codex_home, account_key, false)) orelse
+            return error.VpnNotConfigured;
+        defer allocator.free(proxy_url);
+
+        try out.print("export HTTP_PROXY=\"{s}\"\n", .{proxy_url});
+        try out.print("export HTTPS_PROXY=\"{s}\"\n", .{proxy_url});
+        try out.print("export ALL_PROXY=\"{s}\"\n", .{proxy_url});
+        try out.print("export http_proxy=\"{s}\"\n", .{proxy_url});
+        try out.print("export https_proxy=\"{s}\"\n", .{proxy_url});
+        try out.print("export all_proxy=\"{s}\"\n", .{proxy_url});
+        try out.writeAll("export NO_PROXY=\"localhost,127.0.0.1,::1\"\n");
+        try out.writeAll("export no_proxy=\"localhost,127.0.0.1,::1\"\n");
+        try out.flush();
+        return;
+    }
+
+    // Active-session gateway mode: automatically switches when `codex-auth switch` runs.
+    var reg = try registry.loadRegistry(allocator, codex_home);
+    defer reg.deinit(allocator);
+    if (reg.active_account_key) |ak| {
+        var info_opt = try vpn.manager.activateSessionRoute(allocator, codex_home, ak);
+        if (info_opt) |*info| info.deinit(allocator);
+    } else {
+        try vpn.gateway.ensureGatewayDaemonRunning(allocator, codex_home, loaded.store.gateway_port);
+    }
+
+    const gw_url = try allocator.print("http://127.0.0.1:{d}", .{loaded.store.gateway_port});
+    defer allocator.free(gw_url);
+    try out.print("export HTTP_PROXY=\"{s}\"\n", .{gw_url});
+    try out.print("export HTTPS_PROXY=\"{s}\"\n", .{gw_url});
+    try out.print("export ALL_PROXY=\"{s}\"\n", .{gw_url});
+    try out.print("export http_proxy=\"{s}\"\n", .{gw_url});
+    try out.print("export https_proxy=\"{s}\"\n", .{gw_url});
+    try out.print("export all_proxy=\"{s}\"\n", .{gw_url});
+    try out.writeAll("export NO_PROXY=\"localhost,127.0.0.1,::1\"\n");
+    try out.writeAll("export no_proxy=\"localhost,127.0.0.1,::1\"\n");
+    try out.flush();
+}
+
+fn handleToggle(allocator: std.mem.Allocator, codex_home: []const u8, enabled: bool) !void {
+    var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    loaded.store.enabled = enabled;
+    try vpn.store.saveStore(allocator, loaded.path, &loaded.store);
+    if (!enabled) {
+        vpn.gateway.stopGateway(allocator, codex_home, loaded.store.gateway_port);
+        vpn.tunnel.stopAllProfileTunnels(allocator, codex_home, &loaded.store);
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    try out.print("VPN session isolation {s}.\n", .{if (enabled) "enabled" else "disabled"});
+    try out.flush();
+}

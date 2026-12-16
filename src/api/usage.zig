@@ -67,6 +67,14 @@ const ParsedCurlHttpOutput = struct {
 };
 
 pub fn fetchUsageForAuthPathDetailed(allocator: std.mem.Allocator, auth_path: []const u8) !UsageFetchResult {
+    return fetchUsageForAuthPathDetailedWithProxy(allocator, auth_path, null);
+}
+
+pub fn fetchUsageForAuthPathDetailedWithProxy(
+    allocator: std.mem.Allocator,
+    auth_path: []const u8,
+    proxy_url: ?[]const u8,
+) !UsageFetchResult {
     const info = try auth.parseAuthInfo(allocator, auth_path);
     defer info.deinit(allocator);
     const plan_expires_at = info.plan_expires_at;
@@ -99,7 +107,7 @@ pub fn fetchUsageForAuthPathDetailed(allocator: std.mem.Allocator, auth_path: []
         .plan_expires_at_known = true,
     };
 
-    var result = try fetchUsageForTokenDetailed(allocator, default_usage_endpoint, access_token, chatgpt_account_id);
+    var result = try fetchUsageForTokenDetailedWithProxy(allocator, default_usage_endpoint, access_token, chatgpt_account_id, proxy_url);
     result.access_token_expires_at = auth.accessTokenExpiresAt(allocator, access_token) catch null;
     result.plan_expires_at = plan_expires_at;
     result.plan_expires_at_known = true;
@@ -122,12 +130,31 @@ pub fn fetchUsageForAuthPathsDetailedBatch(
     auth_paths: []const []const u8,
     max_concurrency: usize,
 ) ![]BatchUsageFetchResult {
-    return fetchUsageForAuthPathsDetailedBatchWithRunner(allocator, auth_paths, max_concurrency, chatgpt_http.runGetJsonBatchCommand);
+    return fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(allocator, auth_paths, null, max_concurrency, chatgpt_http.runGetJsonBatchCommand);
+}
+
+pub fn fetchUsageForAuthPathsDetailedBatchWithProxies(
+    allocator: std.mem.Allocator,
+    auth_paths: []const []const u8,
+    proxy_urls: []const ?[]const u8,
+    max_concurrency: usize,
+) ![]BatchUsageFetchResult {
+    return fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(allocator, auth_paths, proxy_urls, max_concurrency, chatgpt_http.runGetJsonBatchCommand);
 }
 
 pub fn fetchUsageForAuthPathsDetailedBatchWithRunner(
     allocator: std.mem.Allocator,
     auth_paths: []const []const u8,
+    max_concurrency: usize,
+    get_json_batch: GetJsonBatchFn,
+) ![]BatchUsageFetchResult {
+    return fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(allocator, auth_paths, null, max_concurrency, get_json_batch);
+}
+
+pub fn fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(
+    allocator: std.mem.Allocator,
+    auth_paths: []const []const u8,
+    proxy_urls: ?[]const ?[]const u8,
     max_concurrency: usize,
     get_json_batch: GetJsonBatchFn,
 ) ![]BatchUsageFetchResult {
@@ -174,9 +201,16 @@ pub fn fetchUsageForAuthPathsDetailedBatchWithRunner(
             continue;
         };
 
+        const req_proxy: ?[]const u8 = if (proxy_urls) |urls| urls[idx] else null;
+
         var existing_request_index: ?usize = null;
         for (requests.items, 0..) |request, request_idx| {
-            if (std.mem.eql(u8, request.access_token, access_token) and
+            const same_proxy = if (request.proxy_url) |rp|
+                (if (req_proxy) |p| std.mem.eql(u8, rp, p) else false)
+            else
+                req_proxy == null;
+            if (same_proxy and
+                std.mem.eql(u8, request.access_token, access_token) and
                 std.mem.eql(u8, request.account_id, chatgpt_account_id))
             {
                 existing_request_index = request_idx;
@@ -192,6 +226,7 @@ pub fn fetchUsageForAuthPathsDetailedBatchWithRunner(
         try requests.append(arena, .{
             .access_token = try arena.dupe(u8, access_token),
             .account_id = try arena.dupe(u8, chatgpt_account_id),
+            .proxy_url = if (req_proxy) |p| try arena.dupe(u8, p) else null,
         });
         request_indexes[idx] = requests.items.len - 1;
     }
@@ -265,7 +300,17 @@ pub fn fetchUsageForTokenDetailed(
     access_token: []const u8,
     account_id: []const u8,
 ) !UsageFetchResult {
-    const http_result = try runUsageCommand(allocator, endpoint, access_token, account_id);
+    return fetchUsageForTokenDetailedWithProxy(allocator, endpoint, access_token, account_id, null);
+}
+
+pub fn fetchUsageForTokenDetailedWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    access_token: []const u8,
+    account_id: []const u8,
+    proxy_url: ?[]const u8,
+) !UsageFetchResult {
+    const http_result = try runUsageCommandWithProxy(allocator, endpoint, access_token, account_id, proxy_url);
     defer allocator.free(http_result.body);
     const error_code = parseNonSuccessErrorCode(allocator, http_result.status_code, http_result.body);
     if (http_result.body.len == 0) {
@@ -278,7 +323,7 @@ pub fn fetchUsageForTokenDetailed(
     var snapshot = try parseUsageResponse(allocator, http_result.body);
     if (snapshot) |*value| {
         errdefer registry.freeRateLimitSnapshot(allocator, value);
-        if (fetchResetCreditDetailsForToken(allocator, access_token, account_id) catch |err| blk: {
+        if (fetchResetCreditDetailsForTokenWithProxy(allocator, access_token, account_id, proxy_url) catch |err| blk: {
             if (err == error.Canceled) return error.Canceled;
             break :blk null;
         }) |details| {
@@ -292,12 +337,13 @@ pub fn fetchUsageForTokenDetailed(
     };
 }
 
-fn fetchResetCreditDetailsForToken(
+fn fetchResetCreditDetailsForTokenWithProxy(
     allocator: std.mem.Allocator,
     access_token: []const u8,
     account_id: []const u8,
+    proxy_url: ?[]const u8,
 ) !?[]registry.ResetCreditCard {
-    const http_result = try chatgpt_http.runGetJsonCommand(allocator, default_reset_credits_endpoint, access_token, account_id);
+    const http_result = try chatgpt_http.runGetJsonCommandWithProxy(allocator, default_reset_credits_endpoint, access_token, account_id, proxy_url);
     defer allocator.free(http_result.body);
     if (http_result.body.len == 0 or isNonSuccessStatus(http_result.status_code)) return null;
     return try parseResetCreditResponse(allocator, http_result.body);
@@ -505,13 +551,14 @@ fn ceilMinutes(seconds: i64) ?i64 {
     return @divTrunc(seconds + 59, 60);
 }
 
-fn runUsageCommand(
+fn runUsageCommandWithProxy(
     allocator: std.mem.Allocator,
     endpoint: []const u8,
     access_token: []const u8,
     account_id: []const u8,
+    proxy_url: ?[]const u8,
 ) !UsageHttpResult {
-    const result = try chatgpt_http.runGetJsonCommand(allocator, endpoint, access_token, account_id);
+    const result = try chatgpt_http.runGetJsonCommandWithProxy(allocator, endpoint, access_token, account_id, proxy_url);
     return .{
         .body = result.body,
         .status_code = result.status_code,

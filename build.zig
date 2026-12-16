@@ -114,6 +114,7 @@ pub fn build(b: *std.Build) void {
         "tests/workflows_core_test.zig",
         "tests/workflows_daemon_test.zig",
         "tests/workflows_live_test.zig",
+        "tests/vpn_isolation_test.zig",
     };
 
     const test_options = b.addOptions();

@@ -2,6 +2,7 @@ const std = @import("std");
 const app_runtime = @import("../core/runtime.zig");
 const auth = @import("../auth/auth.zig");
 const me_api = @import("../api/me.zig");
+const vpn_manager = @import("../vpn/manager.zig");
 const common = @import("common.zig");
 const clean = @import("clean.zig");
 const parse = @import("parse.zig");
@@ -425,11 +426,16 @@ fn importApiKeyAuthData(
     auth_data: []const u8,
 ) !ImportOutcome {
     const api_key = info.openai_api_key orelse return error.MissingOpenAIAPIKey;
-    var me = try me_api.fetchMeForApiKey(allocator, api_key);
+    var vpn_proxy = try vpn_manager.ensureIsolatedProxyUrlForApiKeyAlloc(allocator, codex_home, api_key);
+    defer if (vpn_proxy) |*vp| vp.deinit(allocator);
+    var me = try me_api.fetchMeForApiKeyWithProxy(allocator, api_key, if (vpn_proxy) |vp| vp.proxy_url else null);
     defer me.deinit(allocator);
 
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
+    if (vpn_proxy) |vp| {
+        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+    }
     const alias = explicit_alias orelse "";
     const replace_idx = findAccountIndexByAccountKey(reg, record_key);
     const existed = replace_idx != null;
@@ -455,11 +461,16 @@ fn importApiKeyAuthFile(
     info: *const @import("../auth/auth.zig").AuthInfo,
 ) !ImportOutcome {
     const api_key = info.openai_api_key orelse return error.MissingOpenAIAPIKey;
-    var me = try me_api.fetchMeForApiKey(allocator, api_key);
+    var vpn_proxy = try vpn_manager.ensureIsolatedProxyUrlForApiKeyAlloc(allocator, codex_home, api_key);
+    defer if (vpn_proxy) |*vp| vp.deinit(allocator);
+    var me = try me_api.fetchMeForApiKeyWithProxy(allocator, api_key, if (vpn_proxy) |vp| vp.proxy_url else null);
     defer me.deinit(allocator);
 
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
+    if (vpn_proxy) |vp| {
+        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+    }
     const alias = explicit_alias orelse "";
     const replace_idx = findAccountIndexByAccountKey(reg, record_key);
     const existed = replace_idx != null;
@@ -657,11 +668,16 @@ fn syncCurrentApiKeyAuthBestEffort(
     info: *const @import("../auth/auth.zig").AuthInfo,
 ) !?ImportOutcome {
     const api_key = info.openai_api_key orelse return null;
-    var me = me_api.fetchMeForApiKey(allocator, api_key) catch return null;
+    var vpn_proxy = vpn_manager.ensureIsolatedProxyUrlForApiKeyAlloc(allocator, codex_home, api_key) catch return null;
+    defer if (vpn_proxy) |*vp| vp.deinit(allocator);
+    var me = me_api.fetchMeForApiKeyWithProxy(allocator, api_key, if (vpn_proxy) |vp| vp.proxy_url else null) catch return null;
     defer me.deinit(allocator);
 
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
+    if (vpn_proxy) |vp| {
+        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+    }
     const existing_idx = findAccountIndexByAccountKey(reg, record_key);
 
     const dest = try accountAuthPath(allocator, codex_home, record_key);

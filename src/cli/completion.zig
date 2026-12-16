@@ -311,6 +311,9 @@ const list_flags = [_]FlagSpec{
 };
 const login_flags = [_]FlagSpec{
     .{ .name = "--device-auth", .desc = "Run codex login with device auth" },
+    .{ .name = "--clean-browser", .desc = "Open a fresh cache-free browser window for OAuth login", .conflicts = &.{"--no-clean-browser"} },
+    .{ .name = "--no-clean-browser", .desc = "Use codex login directly instead of clean browser flow", .conflicts = &.{"--clean-browser"} },
+    .{ .name = "--vpn", .desc = "Bind the new login session to a specific VPN profile", .value = .freeform },
 };
 const import_flags = [_]FlagSpec{
     .{ .name = "--alias", .desc = "Set an alias for a single imported account", .value = .freeform },
@@ -381,6 +384,20 @@ const alias_subs = [_]CmdSpec{
 const config_subs = [_]CmdSpec{
     .{ .name = "live", .desc = "Manage live refresh settings", .flags = &config_live_flags },
 };
+const vpn_subs = [_]CmdSpec{
+    .{ .name = "sync", .desc = "Pull and verify static-IP VPN configs from local client" },
+    .{ .name = "status", .desc = "Show VPN isolation status and bindings" },
+    .{ .name = "bind", .desc = "Bind an account to a static-IP VPN profile" },
+    .{ .name = "check", .desc = "Verify VPN tunnel health and pinned IP immutability" },
+    .{ .name = "failover", .desc = "Replace unresponsive or IP-drifted VPN configs" },
+    .{ .name = "gateway", .desc = "Manage the hermetic local session gateway" },
+    .{ .name = "env", .desc = "Print session-scoped proxy environment variables" },
+    .{ .name = "enable", .desc = "Enable strict VPN session isolation" },
+    .{ .name = "disable", .desc = "Disable VPN session isolation" },
+};
+const exec_flags = [_]FlagSpec{
+    .{ .name = "--account", .desc = "Pin command execution to one account and its VPN", .value = .freeform },
+};
 
 const command_specs = [_]CmdSpec{
     .{ .name = "help", .desc = "Show command-specific help", .positionals = &help_positionals, .accepts_help = false },
@@ -396,6 +413,8 @@ const command_specs = [_]CmdSpec{
     .{ .name = "completion", .desc = "Generate shell completion scripts", .positionals = &completion_positionals },
     .{ .name = "config", .desc = "Manage configuration", .subs = &config_subs },
     .{ .name = "app", .desc = "Launch Codex App with CLI overrides", .flags = &app_flags },
+    .{ .name = "vpn", .desc = "Manage per-session hermetic VPN isolation", .subs = &vpn_subs },
+    .{ .name = "exec", .desc = "Run a command inside an isolated VPN session", .flags = &exec_flags },
 };
 const empty_spec = CmdSpec{ .name = "-", .desc = "Switch to the previous active account", .flags = &dash_flags };
 

@@ -17,7 +17,15 @@ pub const MeResult = struct {
 };
 
 pub fn fetchMeForApiKey(allocator: std.mem.Allocator, api_key: []const u8) !MeResult {
-    return fetchMeForApiKeyFromEndpoint(allocator, default_me_endpoint, api_key);
+    return fetchMeForApiKeyFromEndpointWithProxy(allocator, default_me_endpoint, api_key, null);
+}
+
+pub fn fetchMeForApiKeyWithProxy(
+    allocator: std.mem.Allocator,
+    api_key: []const u8,
+    proxy_url: ?[]const u8,
+) !MeResult {
+    return fetchMeForApiKeyFromEndpointWithProxy(allocator, default_me_endpoint, api_key, proxy_url);
 }
 
 pub fn fetchMeForApiKeyFromEndpoint(
@@ -25,7 +33,16 @@ pub fn fetchMeForApiKeyFromEndpoint(
     endpoint: []const u8,
     api_key: []const u8,
 ) !MeResult {
-    const http_result = try http.runBearerGetJsonCommand(allocator, endpoint, api_key);
+    return fetchMeForApiKeyFromEndpointWithProxy(allocator, endpoint, api_key, null);
+}
+
+pub fn fetchMeForApiKeyFromEndpointWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    api_key: []const u8,
+    proxy_url: ?[]const u8,
+) !MeResult {
+    const http_result = try http.runBearerGetJsonCommandWithProxy(allocator, endpoint, api_key, proxy_url);
     defer allocator.free(http_result.body);
 
     if (http_result.status_code) |status| {

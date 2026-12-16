@@ -3,6 +3,7 @@ const app_runtime = @import("../core/runtime.zig");
 const registry = @import("../registry/root.zig");
 const sessions = @import("../session.zig");
 const usage_api = @import("../api/usage.zig");
+const vpn = @import("../vpn/root.zig");
 
 const foreground_usage_refresh_concurrency: usize = 5;
 pub const max_usage_override_display_width: usize = 25;
@@ -361,23 +362,72 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
         if (fetch_account_indices.items.len == 0) break :batch_fetch;
 
         const auth_paths = try auth_path_arena.alloc([]const u8, fetch_account_indices.items.len);
+        const vpn_enabled = vpn.manager.isIsolationEnabled(auth_path_arena, codex_home);
+        var filtered_indices = std.ArrayList(usize).empty;
+        defer filtered_indices.deinit(auth_path_arena);
+        var filtered_auth_paths = std.ArrayList([]const u8).empty;
+        defer filtered_auth_paths.deinit(auth_path_arena);
+        var filtered_proxies = std.ArrayList(?[]const u8).empty;
+        defer filtered_proxies.deinit(auth_path_arena);
+
         for (fetch_account_indices.items, 0..) |account_idx, fetch_idx| {
             const account = &reg.accounts.items[account_idx];
-            auth_paths[fetch_idx] = try registry.accountAuthPath(auth_path_arena, codex_home, account.account_key);
+            const auth_path = try registry.accountAuthPath(auth_path_arena, codex_home, account.account_key);
+            auth_paths[fetch_idx] = auth_path;
             worker_results[account_idx].requested = true;
+
+            if (vpn_enabled and fetch_batch == usage_api.fetchUsageForAuthPathsDetailedBatch) {
+                const isolated_proxy = vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(
+                    auth_path_arena,
+                    codex_home,
+                    account.account_key,
+                    false,
+                ) catch |err| {
+                    // Fail-closed: never send this account's credentials without a verified bound VPN!
+                    worker_results[account_idx] = .{
+                        .requested = true,
+                        .error_name = @errorName(err),
+                    };
+                    continue;
+                };
+                if (isolated_proxy == null) {
+                    worker_results[account_idx] = .{
+                        .requested = true,
+                        .error_name = "VpnRouteUnbound",
+                    };
+                    continue;
+                }
+                try filtered_indices.append(auth_path_arena, account_idx);
+                try filtered_auth_paths.append(auth_path_arena, auth_path);
+                try filtered_proxies.append(auth_path_arena, isolated_proxy);
+            } else {
+                try filtered_indices.append(auth_path_arena, account_idx);
+                try filtered_auth_paths.append(auth_path_arena, auth_path);
+                try filtered_proxies.append(auth_path_arena, null);
+            }
         }
 
-        const batch_results = fetch_batch(
-            allocator,
-            auth_paths,
-            @min(fetch_account_indices.items.len, foreground_usage_refresh_concurrency),
-        ) catch |err| switch (err) {
+        if (filtered_indices.items.len == 0) break :batch_fetch;
+
+        const batch_results = (if (vpn_enabled and fetch_batch == usage_api.fetchUsageForAuthPathsDetailedBatch)
+            usage_api.fetchUsageForAuthPathsDetailedBatchWithProxies(
+                allocator,
+                filtered_auth_paths.items,
+                filtered_proxies.items,
+                @min(filtered_indices.items.len, foreground_usage_refresh_concurrency),
+            )
+        else
+            fetch_batch(
+                allocator,
+                filtered_auth_paths.items,
+                @min(filtered_indices.items.len, foreground_usage_refresh_concurrency),
+            )) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Canceled => return err,
             else => {
                 if (batch_fetch_failures_are_fatal) return err;
                 const error_name = @errorName(err);
-                for (fetch_account_indices.items) |account_idx| {
+                for (filtered_indices.items) |account_idx| {
                     const worker_result = &worker_results[account_idx];
                     worker_result.* = .{ .requested = true, .error_name = error_name };
                 }
@@ -390,7 +440,7 @@ pub fn refreshForegroundUsageForDisplayWithApiFetchersWithPoolInitUsingApiEnable
         }
 
         for (batch_results, 0..) |*batch_result, fetch_idx| {
-            const idx = fetch_account_indices.items[fetch_idx];
+            const idx = filtered_indices.items[fetch_idx];
             worker_results[idx] = .{
                 .requested = true,
                 .status_code = batch_result.status_code,
@@ -664,13 +714,28 @@ fn foregroundUsageRefreshWorker(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const auth_path = registry.accountAuthPath(arena, codex_home, reg.accounts.items[account_idx].account_key) catch |err| {
+    const account_key = reg.accounts.items[account_idx].account_key;
+    const auth_path = registry.accountAuthPath(arena, codex_home, account_key) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
         return;
     };
 
-    const fetch_result = usage_fetcher(arena, auth_path) catch |err| {
+    const fetch_result = if (usage_fetcher == usage_api.fetchUsageForAuthPathDetailed and vpn.manager.isIsolationEnabled(arena, codex_home)) blk: {
+        const proxy_url = vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(arena, codex_home, account_key, false) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
+            return;
+        } orelse {
+            results[account_idx] = .{ .requested = true, .error_name = "VpnRouteUnbound" };
+            return;
+        };
+        break :blk usage_api.fetchUsageForAuthPathDetailedWithProxy(arena, auth_path, proxy_url) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
+            return;
+        };
+    } else usage_fetcher(arena, auth_path) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         results[account_idx] = .{ .requested = true, .error_name = @errorName(err) };
         return;

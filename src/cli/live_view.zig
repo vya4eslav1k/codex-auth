@@ -14,6 +14,7 @@ const reset_credits_api = @import("../api/reset_credits.zig");
 const transport_mod = @import("../api/transport.zig");
 const registry = @import("../registry/root.zig");
 const api_usage = @import("../api/usage.zig");
+const vpn = @import("../vpn/root.zig");
 const timestamp = @import("../time/timestamp.zig");
 
 const is_windows = builtin.target.os.tag == .windows;
@@ -32,7 +33,11 @@ fn refreshAccountUsageAfterReset(
     const account_idx = registry.findAccountIndexByAccountKey(reg, account_key) orelse return;
     const auth_path = registry.accountAuthPath(allocator, codex_home, account_key) catch return;
     defer allocator.free(auth_path);
-    const fetched = usage_fetcher(allocator, auth_path) catch return;
+    const fetched = if (usage_fetcher == api_usage.fetchUsageForAuthPathDetailed and vpn.manager.isIsolationEnabled(allocator, codex_home)) blk: {
+        const proxy_url = (vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(allocator, codex_home, account_key, false) catch return) orelse return;
+        defer allocator.free(proxy_url);
+        break :blk api_usage.fetchUsageForAuthPathDetailedWithProxy(allocator, auth_path, proxy_url) catch return;
+    } else usage_fetcher(allocator, auth_path) catch return;
     const snapshot = fetched.snapshot orelse return;
     const rec = &reg.accounts.items[account_idx];
     if (rec.last_usage) |*old| registry.freeRateLimitSnapshot(allocator, old);

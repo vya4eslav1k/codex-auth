@@ -23,9 +23,12 @@ pub const BatchHttpResult = types.BatchHttpResult;
 pub const ChildCaptureResult = types.ChildCaptureResult;
 
 pub const runGetJsonCommand = curl.runGetJsonCommand;
+pub const runGetJsonCommandWithProxy = curl.runGetJsonCommandWithProxy;
 pub const runBearerGetJsonCommand = curl.runBearerGetJsonCommand;
+pub const runBearerGetJsonCommandWithProxy = curl.runBearerGetJsonCommandWithProxy;
 pub const runGetJsonBatchCommand = curl.runGetJsonBatchCommand;
 pub const runPostJsonCommand = curl.runCurlPostJsonCommand;
+pub const runPostJsonCommandWithProxy = curl.runCurlPostJsonCommandWithProxy;
 pub const ensureCurlExecutableAvailable = curl.ensureCurlExecutableAvailable;
 
 pub const runChildCapture = child.runChildCapture;

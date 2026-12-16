@@ -8,6 +8,7 @@ const registry = @import("../registry/root.zig");
 const types = @import("../cli/types.zig");
 const io_util = @import("../core/io_util.zig");
 const cli_style = @import("../cli/style.zig");
+const vpn = @import("../vpn/root.zig");
 
 const codex_cli_path_env = "CODEX_CLI_PATH";
 const codex_home_env = "CODEX_HOME";
@@ -745,6 +746,28 @@ fn validateNativeAppLaunchHost(platform: ?types.AppPlatform) !void {
     }
 }
 
+fn resolveGatewayProxyUrlForAppAlloc(allocator: std.mem.Allocator, home: []const u8) !?[]u8 {
+    var loaded = (try vpn.store.loadStoreForCodexHome(allocator, home)) orelse return null;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+    if (!loaded.store.enabled) return null;
+
+    var reg = registry.loadRegistry(allocator, home) catch null;
+    defer if (reg) |*r| r.deinit(allocator);
+    if (reg) |*r| {
+        if (r.active_account_key) |ak| {
+            var info_opt = try vpn.manager.activateSessionRoute(allocator, home, ak);
+            if (info_opt) |*info| info.deinit(allocator);
+        } else {
+            try vpn.gateway.ensureGatewayDaemonRunning(allocator, home, loaded.store.gateway_port);
+        }
+    } else {
+        try vpn.gateway.ensureGatewayDaemonRunning(allocator, home, loaded.store.gateway_port);
+    }
+
+    return try allocator.print("http://127.0.0.1:{d}", .{loaded.store.gateway_port});
+}
+
 fn launchMacExecutableWithStdio(
     allocator: std.mem.Allocator,
     app_id: []const u8,
@@ -760,6 +783,17 @@ fn launchMacExecutableWithStdio(
     defer env_map.deinit();
     try env_map.put(codex_home_env, home);
     if (cli_path) |path| try env_map.put(codex_cli_path_env, path);
+    if (try resolveGatewayProxyUrlForAppAlloc(allocator, home)) |gw_url| {
+        defer allocator.free(gw_url);
+        try env_map.put("HTTP_PROXY", gw_url);
+        try env_map.put("HTTPS_PROXY", gw_url);
+        try env_map.put("ALL_PROXY", gw_url);
+        try env_map.put("http_proxy", gw_url);
+        try env_map.put("https_proxy", gw_url);
+        try env_map.put("all_proxy", gw_url);
+        try env_map.put("NO_PROXY", "localhost,127.0.0.1,::1");
+        try env_map.put("no_proxy", "localhost,127.0.0.1,::1");
+    }
 
     var child = try std.process.spawn(app_runtime.io(), .{
         .argv = &[_][]const u8{launch_path},
@@ -783,12 +817,33 @@ fn launchMac(
     defer allocator.free(home_env);
     const cli_env = if (cli_path) |path| try allocator.print("{s}={s}", .{ codex_cli_path_env, path }) else null;
     defer if (cli_env) |value| allocator.free(value);
+    const gw_url = try resolveGatewayProxyUrlForAppAlloc(allocator, home);
+    defer if (gw_url) |u| allocator.free(u);
+    const http_proxy_env = if (gw_url) |u| try allocator.print("HTTP_PROXY={s}", .{u}) else null;
+    defer if (http_proxy_env) |v| allocator.free(v);
+    const https_proxy_env = if (gw_url) |u| try allocator.print("HTTPS_PROXY={s}", .{u}) else null;
+    defer if (https_proxy_env) |v| allocator.free(v);
+    const all_proxy_env = if (gw_url) |u| try allocator.print("ALL_PROXY={s}", .{u}) else null;
+    defer if (all_proxy_env) |v| allocator.free(v);
+    const http_proxy_lower = if (gw_url) |u| try allocator.print("http_proxy={s}", .{u}) else null;
+    defer if (http_proxy_lower) |v| allocator.free(v);
+    const https_proxy_lower = if (gw_url) |u| try allocator.print("https_proxy={s}", .{u}) else null;
+    defer if (https_proxy_lower) |v| allocator.free(v);
+    const all_proxy_lower = if (gw_url) |u| try allocator.print("all_proxy={s}", .{u}) else null;
+    defer if (all_proxy_lower) |v| allocator.free(v);
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.append(allocator, "/usr/bin/open");
     try argv.appendSlice(allocator, &[_][]const u8{ "--env", home_env });
     if (cli_env) |value| try argv.appendSlice(allocator, &[_][]const u8{ "--env", value });
+    if (http_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (https_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (all_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (http_proxy_lower) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (https_proxy_lower) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (all_proxy_lower) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
+    if (gw_url != null) try argv.appendSlice(allocator, &[_][]const u8{ "--env", "NO_PROXY=localhost,127.0.0.1,::1", "--env", "no_proxy=localhost,127.0.0.1,::1" });
     try argv.appendSlice(allocator, &[_][]const u8{
         "--stdout",
         "/dev/null",

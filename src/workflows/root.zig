@@ -13,6 +13,8 @@ const clean_workflow = @import("clean.zig");
 const completion_workflow = @import("completion.zig");
 const config_workflow = @import("config.zig");
 const app_workflow = @import("app.zig");
+const vpn_workflow = @import("vpn.zig");
+const exec_workflow = @import("exec.zig");
 const list_workflow = @import("list.zig");
 const login_workflow = @import("login.zig");
 const import_workflow = @import("import.zig");
@@ -72,7 +74,10 @@ pub fn main(init: std.process.Init) !u8 {
     defer app_runtime.deinitRuntime();
     runMain(init) catch |err| {
         if (err == error.InvalidCliUsage) return 2;
-        if (isHandledCliError(err)) return 1;
+        if (isHandledCliError(err)) {
+            preflight.printHandledVpnErrorIfNeeded(err);
+            return 1;
+        }
         return err;
     };
     return 0;
@@ -121,6 +126,8 @@ fn runMain(init: std.process.Init) !void {
         },
         .config => |opts| try config_workflow.handleConfig(allocator, codex_home.?, opts),
         .app => |opts| try app_workflow.handleApp(allocator, codex_home.?, opts),
+        .vpn => |opts| try vpn_workflow.handleVpn(allocator, codex_home.?, opts),
+        .exec => |opts| try exec_workflow.handleExec(allocator, codex_home.?, opts),
         .list => |opts| try list_workflow.handleList(allocator, transport.Transport.curl(), codex_home.?, opts),
         .login => |opts| try login_workflow.handleLogin(allocator, codex_home.?, opts),
         .import_auth => |opts| try import_workflow.handleImport(allocator, codex_home.?, opts),

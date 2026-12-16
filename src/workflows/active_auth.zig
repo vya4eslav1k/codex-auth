@@ -2,6 +2,7 @@ const std = @import("std");
 const app_runtime = @import("../core/runtime.zig");
 const auth = @import("../auth/auth.zig");
 const registry = @import("../registry/root.zig");
+const vpn = @import("../vpn/root.zig");
 
 pub fn trackedActiveAccountKey(reg: *registry.Registry) ?[]const u8 {
     const account_key = reg.active_account_key orelse return null;
@@ -31,6 +32,9 @@ pub fn reconcileActiveAuthAfterRemove(
         const account_key = reg.accounts.items[best_idx].account_key;
         if (allow_auth_file_update) {
             try registry.replaceActiveAuthWithAccountByKeyPreservingPrevious(allocator, codex_home, reg, account_key);
+            if (vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+                vpn.manager.syncGatewayAfterRegistryMutation(allocator, codex_home, account_key) catch {};
+            }
         } else {
             try registry.setActiveAccountKeyPreservingPrevious(allocator, reg, account_key);
         }
@@ -45,6 +49,9 @@ pub fn reconcileActiveAuthAfterRemove(
         error.FileNotFound => {},
         else => return err,
     };
+    if (vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+        vpn.manager.syncGatewayAfterRegistryMutation(allocator, codex_home, null) catch {};
+    }
 }
 
 pub const CurrentAuthState = struct {

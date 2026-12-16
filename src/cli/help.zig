@@ -63,6 +63,9 @@ pub fn writeHelp(
     try writeCommandSummary(out, use_color, "config", "Manage configuration");
     try writeCommandDetail(out, use_color, "config live --interval <seconds>");
     try writeCommandSummary(out, use_color, "app", "Launch Codex App with CLI overrides");
+    try writeCommandSummary(out, use_color, "vpn", "Manage per-session hermetic VPN isolation");
+    try writeCommandDetail(out, use_color, "vpn sync|status|bind|check|failover|gateway|env|enable|disable");
+    try writeCommandSummary(out, use_color, "exec [--account <query>] -- <cmd...>", "Run a command inside an isolated VPN session");
 
     try out.writeAll("\n");
     if (use_color) try out.writeAll(style.ansi.cyan);
@@ -140,6 +143,8 @@ fn commandNameForTopic(topic: HelpTopic) []const u8 {
         .completion => "completion",
         .config => "config",
         .app => "app",
+        .vpn => "vpn",
+        .exec => "exec",
     };
 }
 
@@ -158,19 +163,21 @@ fn commandDescriptionForTopic(topic: HelpTopic) []const u8 {
         .completion => "Generate shell completion scripts.",
         .config => "Manage live refresh configuration.",
         .app => "Launch Codex App with CLI overrides.",
+        .vpn => "Manage per-session static-IP VPN isolation and failover.",
+        .exec => "Run a command inside a hermetically isolated VPN session.",
     };
 }
 
 fn commandHelpHasExamples(topic: HelpTopic) bool {
     return switch (topic) {
-        .import_auth, .export_auth, .switch_account, .remove_account, .reset_credits, .alias, .completion, .config, .app => true,
+        .import_auth, .export_auth, .switch_account, .remove_account, .reset_credits, .alias, .completion, .config, .app, .vpn, .exec => true,
         else => false,
     };
 }
 
 fn commandHelpHasOptions(topic: HelpTopic) bool {
     return switch (topic) {
-        .list, .login, .import_auth, .export_auth, .switch_account, .remove_account, .reset_credits, .alias, .completion, .config, .app => true,
+        .list, .login, .import_auth, .export_auth, .switch_account, .remove_account, .reset_credits, .alias, .completion, .config, .app, .vpn, .exec => true,
         else => false,
     };
 }
@@ -247,6 +254,19 @@ fn writeUsageLines(out: *std.Io.Writer, topic: HelpTopic) !void {
         .app => {
             try out.writeAll("  codex-auth app [--id <id>] [--codex-cli-path <path>] [--codex-home <path>] [--platform win|wsl|mac]\n");
         },
+        .vpn => {
+            try out.writeAll("  codex-auth vpn sync [--limit <n>] [--source auto|happ|hiddify|file|url] [--path <file|url>] [--config <path>]\n");
+            try out.writeAll("  codex-auth vpn status [--json]\n");
+            try out.writeAll("  codex-auth vpn bind <account-selector> [<profile-id>]\n");
+            try out.writeAll("  codex-auth vpn check [<account-selector>|--all]\n");
+            try out.writeAll("  codex-auth vpn failover [<account-selector>|--all] [--force]\n");
+            try out.writeAll("  codex-auth vpn gateway [--port <port>] [--daemon|--stop|--status]\n");
+            try out.writeAll("  codex-auth vpn env [--account <account-selector>]\n");
+            try out.writeAll("  codex-auth vpn enable|disable\n");
+        },
+        .exec => {
+            try out.writeAll("  codex-auth exec [--account <account-selector>] -- <command> [args...]\n");
+        },
     }
 }
 
@@ -265,6 +285,8 @@ pub fn helpCommandForTopic(topic: HelpTopic) []const u8 {
         .completion => "codex-auth completion --help",
         .config => "codex-auth config --help",
         .app => "codex-auth app --help",
+        .vpn => "codex-auth vpn --help",
+        .exec => "codex-auth exec --help",
     };
 }
 
@@ -285,6 +307,10 @@ fn writeOptionLines(out: *std.Io.Writer, topic: HelpTopic) !void {
         },
         .login => {
             try out.writeAll("  --device-auth   Run `codex login --device-auth` before adding the account.\n");
+            try out.writeAll("  --clean-browser Open a fresh cache-free browser window for OAuth login/registration.\n");
+            try out.writeAll("  --no-clean-browser\n");
+            try out.writeAll("                  Use `codex login` directly instead of the cache-free browser flow.\n");
+            try out.writeAll("  --vpn <profile> Bind the new login session to a specific verified VPN profile.\n");
         },
         .import_auth => {
             try out.writeAll("  <path>           Import one auth file or every supported auth file in a directory.\n");
@@ -350,6 +376,20 @@ fn writeOptionLines(out: *std.Io.Writer, topic: HelpTopic) !void {
             try out.writeAll("  --platform win|wsl|mac\n");
             try out.writeAll("                     Preselect the app platform. Defaults to the current app setting on Windows and mac on macOS.\n");
             try out.writeAll("  --std              Resolve the app package executable, then attach stdout/stderr to this terminal.\n");
+        },
+        .vpn => {
+            try out.writeAll("  sync       Pull static-IP configs from local Mac VPN client, verify them live, and save to gitignored local config.\n");
+            try out.writeAll("  status     Show VPN isolation state, gateway status, reserve pool, and account bindings.\n");
+            try out.writeAll("  bind       Bind an account exclusively to a verified static-IP VPN profile.\n");
+            try out.writeAll("  check      Verify bound VPN tunnels are responsive and their egress IP has not changed.\n");
+            try out.writeAll("  failover   Replace unresponsive or IP-drifted configs with fresh verified static-IP configs.\n");
+            try out.writeAll("  gateway    Run or manage the hermetic local session gateway (127.0.0.1 only).\n");
+            try out.writeAll("  env        Print shell export variables for session-scoped proxy isolation.\n");
+            try out.writeAll("  enable     Enable strict hermetic VPN session isolation.\n");
+            try out.writeAll("  disable    Disable VPN isolation and stop managed tunnels.\n");
+        },
+        .exec => {
+            try out.writeAll("  --account <query>  Pin this process exclusively to one account's auth snapshot and VPN tunnel.\n");
         },
         else => {},
     }
@@ -436,6 +476,17 @@ fn writeExampleLines(out: *std.Io.Writer, topic: HelpTopic) !void {
         .app => {
             try out.writeAll("  codex-auth app\n");
             try out.writeAll("  codex-auth app --platform win\n");
+        },
+        .vpn => {
+            try out.writeAll("  codex-auth vpn sync --limit 10\n");
+            try out.writeAll("  codex-auth vpn status\n");
+            try out.writeAll("  codex-auth vpn check --all\n");
+            try out.writeAll("  codex-auth vpn failover --all\n");
+            try out.writeAll("  eval \"$(codex-auth vpn env)\"\n");
+        },
+        .exec => {
+            try out.writeAll("  codex-auth exec -- codext\n");
+            try out.writeAll("  codex-auth exec --account work -- codex\n");
         },
     }
 }
