@@ -739,17 +739,25 @@ test "Multi-window OAuth callback broker routes concurrent callbacks strictly by
     };
     const broker_t = try std.Thread.spawn(.{}, BrokerThread.run, .{ allocator, home_path, broker_port });
     defer {
-        const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(broker_port) };
-        if (addr.connect(io, .{ .mode = .stream })) |s| {
-            defer s.close(io);
-            var wb: [256]u8 = undefined;
-            var w = s.writer(io, &wb);
-            w.interface.writeAll("POST /_codex_auth_oauth_broker/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch {};
-            w.interface.flush() catch {};
-        } else |_| {}
+        vpn.browser_login.shutdownOAuthBroker(allocator, home_path, broker_port);
         broker_t.join();
     }
     try std.testing.expect(vpn.probe.waitForLoopbackPort(broker_port, 2000));
+
+    // Unauthenticated CSRF shutdown MUST be rejected with 403 Forbidden.
+    {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(broker_port) };
+        const s = try addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [256]u8 = undefined;
+        var w = s.writer(io, &wb);
+        try w.interface.writeAll("POST /_codex_auth_oauth_broker/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        try w.interface.flush();
+        var rb: [256]u8 = undefined;
+        var sl: [1][]u8 = .{&rb};
+        const rn = try s.read(io, &sl);
+        try std.testing.expect(std.mem.find(u8, rb[0..rn], "403 Forbidden") != null);
+    }
 
     const sendRawGet = struct {
         fn call(alloc: std.mem.Allocator, port: u16, path: []const u8) ![]u8 {
@@ -897,4 +905,43 @@ test "Flexible credential parser handles arbitrary delimiters and field ordering
         try std.testing.expectEqualStrings(c.want_pass, parsed.password);
         try std.testing.expectEqualStrings(c.want_totp, parsed.totp_secret);
     }
+
+    // Regression: delimiters in password must not corrupt email; lowercase passphrases must not be treated as TOTP.
+    {
+        var p1 = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, "alice@example.com:pass|word", true);
+        defer p1.deinit(allocator);
+        try std.testing.expectEqualStrings("alice@example.com", p1.email);
+        try std.testing.expectEqualStrings("pass|word", p1.password);
+        try std.testing.expectEqualStrings("", p1.totp_secret);
+
+        var p2 = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, "alice@example.com:correcthorsebattery", true);
+        defer p2.deinit(allocator);
+        try std.testing.expectEqualStrings("alice@example.com", p2.email);
+        try std.testing.expectEqualStrings("correcthorsebattery", p2.password);
+        try std.testing.expectEqualStrings("", p2.totp_secret);
+
+        // Broken 3-field line must NOT fall back into storing the entire line as email.
+        try std.testing.expectError(
+            error.InvalidBatchCredentialsFormat,
+            vpn.manager.parseFlexibleCredentialLineAlloc(allocator, "alice@example.com:p:ass:not_a_totp_key!", true),
+        );
+    }
+
+    // Regression: otpauth percent-decoding and hotp rejection.
+    {
+        var cfg = try vpn.totp.parseSecretOrUriAlloc(allocator, "otpauth://totp/OpenAI:a@b.com?secret=JBSWY3DPEHPK3PXP%3D%3D#frag");
+        defer cfg.deinit(allocator);
+        try std.testing.expectError(
+            error.InvalidTotpSecret,
+            vpn.totp.parseSecretOrUriAlloc(allocator, "otpauth://hotp/OpenAI:a@b.com?secret=JBSWY3DPEHPK3PXP"),
+        );
+    }
+
+    // Regression: profile ID path traversal rejection & IPv4-mapped IPv6 rejection.
+    try std.testing.expect(vpn.store.isValidProfileId("vpn-1fd34cc861eb"));
+    try std.testing.expect(!vpn.store.isValidProfileId("../tmp/pwn"));
+    try std.testing.expect(!vpn.store.isValidProfileId("a/b"));
+    try std.testing.expect(!vpn.probe.isValidPublicIp("::ffff:127.0.0.1"));
+    try std.testing.expect(!vpn.probe.isValidPublicIp("::ffff:10.0.0.1"));
+    try std.testing.expect(vpn.probe.isValidPublicIp("203.23.179.142"));
 }

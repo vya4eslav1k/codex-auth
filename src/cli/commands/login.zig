@@ -51,45 +51,50 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
         if (std.mem.eql(u8, arg, "--vpn")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--vpn` requires a profile ID or email.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (opts.vpn_profile_id) |old| allocator.free(old);
-            opts.vpn_profile_id = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            opts.vpn_profile_id = dup;
             continue;
         }
         if (std.mem.eql(u8, arg, "--email")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--email` requires a value.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (opts.email) |old| allocator.free(old);
-            opts.email = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            opts.email = dup;
             continue;
         }
         if (std.mem.eql(u8, arg, "--password")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--password` requires a value.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (opts.password) |old| {
-                @memset(old, 0);
+                std.crypto.secureZero(u8, old);
                 allocator.free(old);
             }
-            opts.password = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            opts.password = dup;
             continue;
         }
         if (std.mem.eql(u8, arg, "--totp")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--totp` requires a Base32 secret or otpauth:// URI.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (opts.totp_secret) |old| {
-                @memset(old, 0);
+                std.crypto.secureZero(u8, old);
                 allocator.free(old);
             }
-            opts.totp_secret = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            opts.totp_secret = dup;
             continue;
         }
         if (std.mem.eql(u8, arg, "--creds")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--creds` requires a credential line.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (opts.creds_line) |old| {
-                @memset(old, 0);
+                std.crypto.secureZero(u8, old);
                 allocator.free(old);
             }
-            opts.creds_line = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            opts.creds_line = dup;
             continue;
         }
         if (std.mem.eql(u8, arg, "--terminal") or std.mem.eql(u8, arg, "-t")) {

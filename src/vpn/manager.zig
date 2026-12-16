@@ -154,31 +154,35 @@ pub fn parseBatchCredentialsAlloc(
     if (trimmed.len == 0) return list;
 
     if (trimmed[0] == '[' or trimmed[0] == '{') {
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
-        defer parsed.deinit();
-        const items: []const std.json.Value = switch (parsed.value) {
-            .array => |arr| arr.items,
-            .object => |obj| blk: {
-                if (obj.get("accounts")) |v| {
-                    if (v == .array) break :blk v.array.items;
-                }
-                break :blk &.{parsed.value};
-            },
-            else => return error.InvalidBatchCredentialsFormat,
-        };
-        for (items) |entry| {
-            if (entry != .object) continue;
-            const obj = entry.object;
-            const email = jsonNonEmptyStr(obj, "email") orelse jsonNonEmptyStr(obj, "account_email") orelse return error.InvalidBatchCredentialsFormat;
-            const password = jsonNonEmptyStr(obj, "password") orelse jsonNonEmptyStr(obj, "account_password") orelse jsonNonEmptyStr(obj, "pass") orelse "";
-            const secret = jsonNonEmptyStr(obj, "totp_secret") orelse
-                jsonNonEmptyStr(obj, "totp") orelse
-                jsonNonEmptyStr(obj, "secret") orelse
-                jsonNonEmptyStr(obj, "2fa") orelse
-                jsonNonEmptyStr(obj, "key") orelse "";
-            try appendValidatedCredential(allocator, &list, email, password, secret);
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+            const items: []const std.json.Value = switch (parsed.value) {
+                .array => |arr| arr.items,
+                .object => |obj| blk: {
+                    if (obj.get("accounts")) |v| {
+                        if (v == .array) break :blk v.array.items;
+                    }
+                    break :blk &.{parsed.value};
+                },
+                else => return error.InvalidBatchCredentialsFormat,
+            };
+            for (items) |entry| {
+                if (entry != .object) continue;
+                const obj = entry.object;
+                const email = jsonNonEmptyStr(obj, "email") orelse jsonNonEmptyStr(obj, "account_email") orelse return error.InvalidBatchCredentialsFormat;
+                const password = jsonNonEmptyStr(obj, "password") orelse jsonNonEmptyStr(obj, "account_password") orelse jsonNonEmptyStr(obj, "pass") orelse "";
+                const secret = jsonNonEmptyStr(obj, "totp_secret") orelse
+                    jsonNonEmptyStr(obj, "totp") orelse
+                    jsonNonEmptyStr(obj, "secret") orelse
+                    jsonNonEmptyStr(obj, "2fa") orelse
+                    jsonNonEmptyStr(obj, "key") orelse "";
+                try appendValidatedCredential(allocator, &list, email, password, secret);
+            }
+            return list;
+        } else |_| {
+            // Fall through to delimited line parser when a password starts with `[` or `{`.
         }
-        return list;
     }
 
     var lines = std.mem.splitScalar(u8, raw_text, '\n');
@@ -216,15 +220,27 @@ fn trimCredentialToken(raw: []const u8) []const u8 {
 }
 
 pub fn looksLikeEmail(tok: []const u8) bool {
-    if (tok.len < 5) return false;
+    if (tok.len < 5 or tok.len > 254) return false;
     if (startsWithIgnoreCase(tok, "otpauth://")) return false;
-    if (std.mem.findAny(u8, tok, " \t\r\n") != null) return false;
+    if (std.mem.findAny(u8, tok, " \t\r\n|;,:\"'\\<>") != null) return false;
     const at = std.mem.findScalar(u8, tok, '@') orelse return false;
     if (at == 0 or at + 1 >= tok.len) return false;
-    if (std.mem.findScalar(u8, tok[at + 1 ..], '@') != null) return false;
+    const local = tok[0..at];
     const domain = tok[at + 1 ..];
+    if (std.mem.findScalar(u8, domain, '@') != null) return false;
+    if (local[0] == '.' or local[local.len - 1] == '.') return false;
+    if (std.mem.find(u8, local, "..") != null) return false;
+    for (local) |c| {
+        if (c < 0x21 or c > 0x7e) return false;
+    }
     const dot = std.mem.findScalar(u8, domain, '.') orelse return false;
     if (dot == 0 or dot + 1 >= domain.len) return false;
+    if (domain[0] == '.' or domain[domain.len - 1] == '.' or domain[0] == '-' or domain[domain.len - 1] == '-') return false;
+    if (std.mem.find(u8, domain, "..") != null) return false;
+    for (domain) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '-';
+        if (!ok) return false;
+    }
     return true;
 }
 
@@ -234,17 +250,17 @@ fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
 }
 
 fn findOtpAuthStart(line: []const u8) ?usize {
-    if (line.len < 10) return null;
+    if (line.len < 15) return null;
     var i: usize = 0;
-    while (i + 10 <= line.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(line[i .. i + 10], "otpauth://")) return i;
+    while (i + 15 <= line.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(line[i .. i + 15], "otpauth://totp/")) return i;
     }
     return null;
 }
 
 /// Returns:
-/// - `2` for strong TOTP match (`otpauth://...` or strict uppercase Base32 `[A-Z2-7=]` len >= 16)
-/// - `1` for weak/lowercase Base32 match (`[A-Za-z2-7=]` len >= 16, no `0/1/8/9`/symbols)
+/// - `2` for strong TOTP match (`otpauth://totp/...` or strict uppercase Base32 `[A-Z2-7]` len >= 16)
+/// - `1` for weak/lowercase Base32 match (`[a-z2-7]` len >= 16 containing at least one digit `2-7`)
 /// - `0` if not a valid TOTP secret
 fn totpCandidateTier(allocator: std.mem.Allocator, tok: []const u8) u8 {
     if (tok.len < 16) return 0;
@@ -253,33 +269,47 @@ fn totpCandidateTier(allocator: std.mem.Allocator, tok: []const u8) u8 {
         cfg.deinit(allocator);
         return 2;
     }
-    var non_sep: usize = 0;
+    var data_chars: usize = 0;
     var has_lower = false;
     var has_upper = false;
+    var has_b32_digit = false;
+    var saw_padding = false;
     for (tok) |c| {
         if (c == ' ' or c == '-') continue;
         if (c == '=') {
-            non_sep += 1;
+            saw_padding = true;
             continue;
         }
+        // Reject non-padding characters after `=`.
+        if (saw_padding) return 0;
         if (c >= 'A' and c <= 'Z') {
             has_upper = true;
-            non_sep += 1;
+            data_chars += 1;
         } else if (c >= 'a' and c <= 'z') {
             has_lower = true;
-            non_sep += 1;
+            data_chars += 1;
         } else if (c >= '2' and c <= '7') {
-            non_sep += 1;
+            has_b32_digit = true;
+            data_chars += 1;
         } else {
             return 0;
         }
     }
-    if (non_sep < 16 or non_sep > 128) return 0;
+    if (data_chars < 16 or data_chars > 128) return 0;
     // Mixed-case Base32 strings are almost certainly passwords rather than TOTP keys.
     if (has_upper and has_lower) return 0;
+    // Lowercase-only alphabetic words (e.g. `correcthorsebattery`) are passphrases, not Base32 TOTP.
+    if (has_lower and !has_b32_digit) return 0;
     var cfg = totp_mod.parseSecretOrUriAlloc(allocator, tok) catch return 0;
     cfg.deinit(allocator);
     return if (!has_lower) 2 else 1;
+}
+
+fn tokenHasBase32Digit(tok: []const u8) bool {
+    for (tok) |c| {
+        if (c >= '2' and c <= '7') return true;
+    }
+    return false;
 }
 
 const ClassifiedTokens = struct {
@@ -303,11 +333,19 @@ fn classifyTokens(allocator: std.mem.Allocator, tokens: []const []const u8, requ
 
     var totp_idx: ?usize = null;
     var best_totp_tier: u8 = 0;
+    var best_totp_has_digit = false;
     for (tokens, 0..) |tok, idx| {
         if (email_idx != null and email_idx.? == idx) continue;
         const tier = totpCandidateTier(allocator, tok);
-        if (tier > best_totp_tier) {
+        if (tier == 0) continue;
+        const has_digit = startsWithIgnoreCase(tok, "otpauth://") or tokenHasBase32Digit(tok);
+        // Prefer higher tier; on equal tier prefer token containing digits `2-7`, then rightmost token.
+        if (tier > best_totp_tier or
+            (tier == best_totp_tier and has_digit and !best_totp_has_digit) or
+            (tier == best_totp_tier and has_digit == best_totp_has_digit))
+        {
             best_totp_tier = tier;
+            best_totp_has_digit = has_digit;
             totp_idx = idx;
         }
     }
@@ -395,18 +433,28 @@ pub fn parseFlexibleCredentialLineAlloc(
     const line = std.mem.trim(u8, raw_line, " \t\r\n");
     if (line.len == 0) return error.InvalidBatchCredentialsFormat;
 
-    // Special handling when an `otpauth://` URI is present anywhere in the line
+    // Special handling when an `otpauth://totp/` URI is present anywhere in the line
     // (because otpauth URIs contain `:`, `@`, `/`, `?`, `=`, `&`).
     if (findOtpAuthStart(line)) |otp_start| {
         var otp_end = otp_start;
+        var seen_q = false;
         while (otp_end < line.len) : (otp_end += 1) {
             const c = line[otp_end];
+            if (c == '?') seen_q = true;
             if (c == '|' or c == ';' or c == ',' or c == '\t' or c == ' ' or c == '"' or c == '\'') break;
+            // After `?` query params, `:` is not part of standard otpauth query values; treat as field separator.
+            if (seen_q and c == ':') break;
         }
         const otp_tok = trimCredentialToken(line[otp_start..otp_end]);
         if (totpCandidateTier(allocator, otp_tok) > 0) {
-            const before = std.mem.trim(u8, line[0..otp_start], " \t|;,: \"'");
-            const after = std.mem.trim(u8, line[otp_end..], " \t|;,: \"'");
+            var before = std.mem.trim(u8, line[0..otp_start], " \t");
+            if (before.len > 0 and (before[before.len - 1] == '|' or before[before.len - 1] == ';' or before[before.len - 1] == ',' or before[before.len - 1] == ':')) {
+                before = std.mem.trim(u8, before[0 .. before.len - 1], " \t");
+            }
+            var after = std.mem.trim(u8, line[otp_end..], " \t");
+            if (after.len > 0 and (after[0] == '|' or after[0] == ';' or after[0] == ',' or after[0] == ':')) {
+                after = std.mem.trim(u8, after[1..], " \t");
+            }
             var rem_buf = std.ArrayList(u8).empty;
             defer rem_buf.deinit(allocator);
             if (before.len > 0) try rem_buf.appendSlice(allocator, before);
@@ -578,12 +626,25 @@ pub fn parseFlexibleCredentialLineAlloc(
     };
 }
 
-/// Returns true if `raw` looks like a multi-field credential string rather than a plain selector/email/profile ID.
+/// Returns true if `raw` looks like a credential string (multi-field line, `otpauth://`,
+/// or a standalone Base32 TOTP secret) rather than a plain email or profile ID.
 pub fn looksLikeCredentialLine(raw: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return false;
     if (startsWithIgnoreCase(trimmed, "otpauth://")) return true;
-    return std.mem.findAny(u8, trimmed, "|;,\t: ") != null;
+    if (std.mem.findAny(u8, trimmed, "|;,\t: ") != null) return true;
+    // Recognize standalone uppercase Base32 TOTP secrets (len >= 16, no `@`, no `-`, all `[A-Z2-7=]`).
+    if (trimmed.len >= 16 and std.mem.findScalar(u8, trimmed, '@') == null and !std.mem.startsWith(u8, trimmed, "vpn-")) {
+        var all_b32 = true;
+        for (trimmed) |c| {
+            if (!((c >= 'A' and c <= 'Z') or (c >= '2' and c <= '7') or c == '=')) {
+                all_b32 = false;
+                break;
+            }
+        }
+        if (all_b32) return true;
+    }
+    return false;
 }
 
 fn jsonNonEmptyStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -662,13 +723,20 @@ pub fn upsertAccountCredentialsBatch(
         } else null;
 
         // 1a. Update existing profile if this email is already assigned to a profile.
+        // Preserve previously saved password / TOTP when omitted (empty) in this update.
         if (store.findProfileByEmail(inp.email)) |existing| {
             if (explicit_profile_id) |want_pid| {
                 if (!std.mem.eql(u8, existing.id, want_pid)) return error.VpnProfileAlreadyBound;
             }
             const pid = try allocator.dupe(u8, existing.id);
             defer allocator.free(pid);
-            try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
+            try store.setProfileCredentials(
+                allocator,
+                pid,
+                inp.email,
+                if (inp.password.len > 0) inp.password else null,
+                if (inp.totp_secret.len > 0) inp.totp_secret else null,
+            );
             const prof = store.findProfileByIdConst(pid).?;
             try assigned.append(allocator, .{
                 .profile_id = try allocator.dupe(u8, prof.id),
@@ -689,7 +757,13 @@ pub fn upsertAccountCredentialsBatch(
                 }
                 const pid = try allocator.dupe(u8, bound.profile_id);
                 defer allocator.free(pid);
-                try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
+                try store.setProfileCredentials(
+                    allocator,
+                    pid,
+                    inp.email,
+                    if (inp.password.len > 0) inp.password else null,
+                    if (inp.totp_secret.len > 0) inp.totp_secret else null,
+                );
                 const prof = store.findProfileByIdConst(pid).?;
                 try assigned.append(allocator, .{
                     .profile_id = try allocator.dupe(u8, prof.id),
@@ -704,13 +778,22 @@ pub fn upsertAccountCredentialsBatch(
 
         // 2. If explicit profile ID was requested (single `accounts add --profile <id>`), validate and use it.
         if (explicit_profile_id) |pid| {
+            if (!store_mod.isValidProfileId(pid)) return error.InvalidVpnProfileId;
             const prof = store.findProfileByIdConst(pid) orelse return error.VpnProfileNotFound;
             if (prof.status != .healthy) return error.VpnProfileUnhealthy;
             if (prof.account_email != null and !std.ascii.eqlIgnoreCase(prof.account_email.?, inp.email)) {
                 return error.VpnProfileAlreadyBound;
             }
             if (store.isProfileBoundToOther(pid, existing_account_key)) return error.VpnProfileAlreadyBound;
-            try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
+            const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+            if (isProfileReservedForLogin(allocator, codex_home, pid, now_sec)) return error.VpnProfileAlreadyBound;
+            try store.setProfileCredentials(
+                allocator,
+                pid,
+                inp.email,
+                if (inp.password.len > 0) inp.password else null,
+                if (inp.totp_secret.len > 0) inp.totp_secret else null,
+            );
             const updated = store.findProfileByIdConst(pid).?;
             try assigned.append(allocator, .{
                 .profile_id = try allocator.dupe(u8, updated.id),
@@ -722,22 +805,35 @@ pub fn upsertAccountCredentialsBatch(
             continue;
         }
 
-        // 3. Pick an unassigned healthy static-IP profile; auto-sync from local Happ/Hiddify if needed!
-        var chosen_idx = store.findBestAvailableProfileIndex(null, null);
+        // 3. Pick an unassigned healthy static-IP profile (excluding active login reservations);
+        // auto-sync from local Happ/Hiddify if needed!
+        const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+        var reserved = try collectActiveLoginReservationsAlloc(allocator, codex_home, &store, now_sec);
+        defer reserved.deinit(allocator);
+        var chosen_idx = store.findBestAvailableProfileIndexExcludingSet(null, null, reserved.items);
         if (chosen_idx == null and !replenished) {
             replenished = true;
             const needed = inputs.len - assigned.items.len;
             tryReplenishReservePoolCount(allocator, codex_home, &store, @max(needed, 4));
-            chosen_idx = store.findBestAvailableProfileIndex(null, null);
+            chosen_idx = store.findBestAvailableProfileIndexExcludingSet(null, null, reserved.items);
         }
         const idx = chosen_idx orelse {
-            try store_mod.saveStore(allocator, store_path, &store);
+            if (assigned.items.len > 0) {
+                try store_mod.saveStore(allocator, store_path, &store);
+                try store_mod.persistStorePathPointer(allocator, codex_home, store_path);
+            }
             return error.VpnNoAvailableProfile;
         };
 
         const pid = try allocator.dupe(u8, store.profiles.items[idx].id);
         defer allocator.free(pid);
-        try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
+        try store.setProfileCredentials(
+            allocator,
+            pid,
+            inp.email,
+            if (inp.password.len > 0) inp.password else null,
+            if (inp.totp_secret.len > 0) inp.totp_secret else null,
+        );
         const prof = store.findProfileByIdConst(pid).?;
         try assigned.append(allocator, .{
             .profile_id = try allocator.dupe(u8, prof.id),
@@ -754,6 +850,7 @@ pub fn upsertAccountCredentialsBatch(
 }
 
 fn loginReservationPathAlloc(allocator: std.mem.Allocator, codex_home: []const u8, profile_id: []const u8) ![]u8 {
+    if (!store_mod.isValidProfileId(profile_id)) return error.InvalidVpnProfileId;
     const dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
     defer allocator.free(dir);
     const filename = try allocator.print("login-res-{s}.lock", .{profile_id});
@@ -949,6 +1046,12 @@ pub fn ensureIsolatedProxyUrlForAccountAlloc(
         force_verify_ip,
     );
     defer route.deinit(allocator);
+
+    // If auto-failover moved this account to a new port, refresh gateway routes immediately
+    // while preserving the existing active session route.
+    if (route.failover_triggered) {
+        syncGatewayRoutesPreservingActive(allocator, codex_home, &loaded.store) catch {};
+    }
 
     return try allocator.print("http://127.0.0.1:{d}", .{route.local_http_port});
 }
@@ -1153,6 +1256,30 @@ pub fn syncGatewayAfterRegistryMutation(
     try syncGatewayStateAndReload(allocator, codex_home, &loaded.store, null, false);
 }
 
+/// Refresh `gateway.state.json` routes (e.g. after background failover or `--no-activate` login)
+/// without hijacking or pausing the currently active session.
+fn syncGatewayRoutesPreservingActive(
+    allocator: std.mem.Allocator,
+    codex_home: []const u8,
+    store: *const store_mod.VpnStore,
+) !void {
+    var existing_state = gateway_mod.loadGatewayState(allocator, codex_home) catch null;
+    defer if (existing_state) |*s| s.deinit(allocator);
+
+    var reg = registry.loadRegistry(allocator, codex_home) catch null;
+    defer if (reg) |*r| r.deinit(allocator);
+
+    const active_key: ?[]const u8 = if (existing_state) |*s|
+        s.active_account_key
+    else if (reg) |*r|
+        r.active_account_key
+    else
+        null;
+    const verified_ok: bool = if (existing_state) |*s| s.verified_ok else (active_key != null);
+
+    try syncGatewayStateAndReload(allocator, codex_home, store, active_key, verified_ok);
+}
+
 pub fn syncGatewayStateAndReload(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
@@ -1262,23 +1389,72 @@ fn tryReplenishReservePoolCount(
     const xray_bin = pull_mod.resolveXrayExecutableAlloc(allocator) catch return;
     defer allocator.free(xray_bin);
 
+    const default_ip = probe_mod.probeCurrentDefaultIpAlloc(allocator);
+    defer if (default_ip) |ip| allocator.free(ip);
+
     const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
     var added: usize = 0;
     for (pulled.candidates.items) |*cand| {
         if (added >= max_add) break;
+        if (!store_mod.isValidProfileId(cand.id)) continue;
         if (store.findProfileByIdConst(cand.id) != null) continue;
         var res = probe_mod.probeOutboundCandidate(allocator, xray_bin, codex_home, cand.outbound_json, true) catch continue;
         defer res.deinit(allocator);
         if (!res.ok or res.egress_ip == null) continue;
+        if (default_ip) |host_ip| {
+            if (std.mem.eql(u8, res.egress_ip.?, host_ip)) continue;
+        }
 
-        const profile: store_mod.VpnProfile = .{
-            .id = allocator.dupe(u8, cand.id) catch continue,
-            .remark = allocator.dupe(u8, cand.remark) catch continue,
-            .protocol = allocator.dupe(u8, cand.protocol) catch continue,
-            .server_host = allocator.dupe(u8, cand.server_host) catch continue,
+        const id_dup = allocator.dupe(u8, cand.id) catch continue;
+        errdefer allocator.free(id_dup);
+        const remark_dup = allocator.dupe(u8, cand.remark) catch {
+            allocator.free(id_dup);
+            continue;
+        };
+        const proto_dup = allocator.dupe(u8, cand.protocol) catch {
+            allocator.free(id_dup);
+            allocator.free(remark_dup);
+            continue;
+        };
+        const host_dup = allocator.dupe(u8, cand.server_host) catch {
+            allocator.free(id_dup);
+            allocator.free(remark_dup);
+            allocator.free(proto_dup);
+            continue;
+        };
+        const ip_dup = allocator.dupe(u8, res.egress_ip.?) catch {
+            allocator.free(id_dup);
+            allocator.free(remark_dup);
+            allocator.free(proto_dup);
+            allocator.free(host_dup);
+            continue;
+        };
+        const country_dup = allocator.dupe(u8, res.country orelse "") catch {
+            allocator.free(id_dup);
+            allocator.free(remark_dup);
+            allocator.free(proto_dup);
+            allocator.free(host_dup);
+            allocator.free(ip_dup);
+            continue;
+        };
+        const out_dup = allocator.dupe(u8, cand.outbound_json) catch {
+            allocator.free(id_dup);
+            allocator.free(remark_dup);
+            allocator.free(proto_dup);
+            allocator.free(host_dup);
+            allocator.free(ip_dup);
+            allocator.free(country_dup);
+            continue;
+        };
+
+        var profile: store_mod.VpnProfile = .{
+            .id = id_dup,
+            .remark = remark_dup,
+            .protocol = proto_dup,
+            .server_host = host_dup,
             .server_port = cand.server_port,
-            .pinned_egress_ip = allocator.dupe(u8, res.egress_ip.?) catch continue,
-            .country = allocator.dupe(u8, res.country orelse "") catch continue,
+            .pinned_egress_ip = ip_dup,
+            .country = country_dup,
             .local_http_port = 0,
             .local_socks_port = 0,
             .status = .healthy,
@@ -1286,9 +1462,12 @@ fn tryReplenishReservePoolCount(
             .verified_at = now_sec,
             .last_checked_at = now_sec,
             .failure_count = 0,
-            .outbound_json = allocator.dupe(u8, cand.outbound_json) catch continue,
+            .outbound_json = out_dup,
         };
-        const outcome = store.upsertVerifiedProfile(allocator, profile) catch continue;
+        const outcome = store.upsertVerifiedProfile(allocator, profile) catch {
+            profile.deinit(allocator);
+            continue;
+        };
         if (outcome == .inserted) added += 1;
     }
     if (store.source == null) {
@@ -1395,27 +1574,48 @@ pub fn prepareLoginSessionProfile(
 
     const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
 
+    var reg = registry.loadRegistry(allocator, codex_home) catch null;
+    defer if (reg) |*r| r.deinit(allocator);
+
     var resolved_idx: ?usize = null;
+    var expected_account_key: ?[]const u8 = null;
+    if (hint_email) |email| {
+        if (email.len > 0) {
+            if (reg) |*r| {
+                for (r.accounts.items) |*acc| {
+                    if (std.ascii.eqlIgnoreCase(acc.email, email)) {
+                        expected_account_key = acc.account_key;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     if (explicit_profile_id) |pid| {
         resolved_idx = loaded.store.findProfileIndexById(pid) orelse
             loaded.store.findProfileIndexByEmail(pid) orelse
             return error.VpnProfileNotFound;
+        // If no explicit hint_email was passed, infer expected_account_key from the profile's own saved email.
+        if (expected_account_key == null) {
+            if (loaded.store.profiles.items[resolved_idx.?].account_email) |saved_email| {
+                if (reg) |*r| {
+                    for (r.accounts.items) |*acc| {
+                        if (std.ascii.eqlIgnoreCase(acc.email, saved_email)) {
+                            expected_account_key = acc.account_key;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     } else if (hint_email) |email| {
         if (email.len > 0) {
             if (loaded.store.findProfileIndexByEmail(email)) |idx| {
                 resolved_idx = idx;
-            } else {
-                var reg = registry.loadRegistry(allocator, codex_home) catch null;
-                defer if (reg) |*r| r.deinit(allocator);
-                if (reg) |*r| {
-                    for (r.accounts.items) |*acc| {
-                        if (std.ascii.eqlIgnoreCase(acc.email, email)) {
-                            if (loaded.store.findBindingByAccountKeyConst(acc.account_key)) |b| {
-                                resolved_idx = loaded.store.findProfileIndexById(b.profile_id);
-                            }
-                            break;
-                        }
-                    }
+            } else if (expected_account_key) |ak| {
+                if (loaded.store.findBindingByAccountKeyConst(ak)) |b| {
+                    resolved_idx = loaded.store.findProfileIndexById(b.profile_id);
                 }
             }
         }
@@ -1423,8 +1623,17 @@ pub fn prepareLoginSessionProfile(
 
     if (resolved_idx) |idx| {
         const prof = &loaded.store.profiles.items[idx];
-        // Allow logging into a profile that is already assigned to this email (or unbound);
-        // reject only if another active login reservation holds it.
+        // Never allow logging into a permanently quarantined (IP-drifted) profile.
+        if (prof.status == .ip_changed) return error.VpnIpMismatch;
+        // Enforce hermetic 1-to-1 isolation: reject if bound to another account or reserved by another email.
+        if (hint_email) |em| {
+            if (em.len > 0 and prof.account_email != null and !std.ascii.eqlIgnoreCase(prof.account_email.?, em)) {
+                return error.VpnProfileAlreadyBound;
+            }
+        }
+        if (loaded.store.isProfileBoundToOther(prof.id, expected_account_key)) {
+            return error.VpnProfileAlreadyBound;
+        }
         if (isProfileReservedForLogin(allocator, codex_home, prof.id, now_sec)) return error.VpnProfileAlreadyBound;
         try tunnel_mod.ensureProfileTunnel(allocator, codex_home, prof, true, true);
         try writeLoginReservation(allocator, codex_home, prof.id, now_sec);
@@ -1475,40 +1684,83 @@ pub fn prepareLoginSessionProfile(
     return error.VpnNoAvailableProfile;
 }
 
+pub const CommittedLoginRoute = struct {
+    profile_id: []u8,
+    pinned_egress_ip: []u8,
+
+    pub fn deinit(self: *CommittedLoginRoute, allocator: std.mem.Allocator) void {
+        allocator.free(self.profile_id);
+        allocator.free(self.pinned_egress_ip);
+        self.* = undefined;
+    }
+};
+
 pub fn commitLoginProfileBinding(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
     account_key: []const u8,
     profile_id: []const u8,
-) !void {
+    activate_active_route: bool,
+) !?CommittedLoginRoute {
     var lock = try store_mod.StoreLock.acquire(allocator, codex_home);
     defer lock.release();
 
     defer releaseLoginProfileReservation(allocator, codex_home, profile_id);
 
-    var loaded = (try store_mod.loadStoreForCodexHome(allocator, codex_home)) orelse return;
+    var loaded = (try store_mod.loadStoreForCodexHome(allocator, codex_home)) orelse return null;
     defer allocator.free(loaded.path);
     defer loaded.store.deinit(allocator);
 
     const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+    var old_profile_to_transfer: ?[]u8 = null;
+    defer if (old_profile_to_transfer) |p| allocator.free(p);
+
     // Preserve static IP if the user re-logged into an already-bound healthy account.
     if (loaded.store.findBindingByAccountKeyConst(account_key)) |existing| {
         if (!std.mem.eql(u8, existing.profile_id, profile_id)) {
             if (loaded.store.findProfileById(existing.profile_id)) |existing_prof| {
                 if (existing_prof.status == .healthy) {
-                    tunnel_mod.stopProfileTunnel(allocator, codex_home, profile_id);
-                    try tunnel_mod.ensureProfileTunnel(allocator, codex_home, existing_prof, true, false);
-                    try store_mod.saveStore(allocator, loaded.path, &loaded.store);
-                    try syncGatewayStateAndReload(allocator, codex_home, &loaded.store, account_key, true);
-                    return;
+                    if (tunnel_mod.ensureProfileTunnel(allocator, codex_home, existing_prof, true, false)) |_| {
+                        tunnel_mod.stopProfileTunnel(allocator, codex_home, profile_id);
+                        const eff_id = try allocator.dupe(u8, existing_prof.id);
+                        errdefer allocator.free(eff_id);
+                        const eff_ip = try allocator.dupe(u8, existing_prof.pinned_egress_ip);
+                        errdefer allocator.free(eff_ip);
+                        try store_mod.saveStore(allocator, loaded.path, &loaded.store);
+                        if (activate_active_route) {
+                            try syncGatewayStateAndReload(allocator, codex_home, &loaded.store, account_key, true);
+                        } else {
+                            try syncGatewayRoutesPreservingActive(allocator, codex_home, &loaded.store);
+                        }
+                        return .{ .profile_id = eff_id, .pinned_egress_ip = eff_ip };
+                    } else |_| {
+                        // Existing profile became unhealthy/drifted: persist status and fall through to bind verified `profile_id`.
+                        old_profile_to_transfer = try allocator.dupe(u8, existing.profile_id);
+                    }
+                } else {
+                    old_profile_to_transfer = try allocator.dupe(u8, existing.profile_id);
                 }
             }
         }
     }
 
     try loaded.store.bindAccount(allocator, account_key, profile_id, now_sec);
+    if (old_profile_to_transfer) |old_pid| {
+        loaded.store.transferProfileCredentials(allocator, old_pid, profile_id) catch {};
+    }
+    const committed_prof = loaded.store.findProfileByIdConst(profile_id) orelse return error.VpnProfileNotFound;
+    const eff_id = try allocator.dupe(u8, committed_prof.id);
+    errdefer allocator.free(eff_id);
+    const eff_ip = try allocator.dupe(u8, committed_prof.pinned_egress_ip);
+    errdefer allocator.free(eff_ip);
+
     try store_mod.saveStore(allocator, loaded.path, &loaded.store);
-    try syncGatewayStateAndReload(allocator, codex_home, &loaded.store, account_key, true);
+    if (activate_active_route) {
+        try syncGatewayStateAndReload(allocator, codex_home, &loaded.store, account_key, true);
+    } else {
+        try syncGatewayRoutesPreservingActive(allocator, codex_home, &loaded.store);
+    }
+    return .{ .profile_id = eff_id, .pinned_egress_ip = eff_ip };
 }
 
 /// Check health + static-IP integrity of bound accounts.

@@ -58,10 +58,12 @@ pub fn handleExec(allocator: std.mem.Allocator, codex_home: []const u8, opts: cl
         try registry.copyManagedFile(src_auth, dst_auth);
 
         // Strip global CODEX_AUTH_VPN_CONFIG so `codext` inside this pinned session doesn't
-        // misread another account's global gateway state; instead use this account's verified tunnel directly.
+        // misread another account's global gateway state; instead pin this account's verified tunnel
+        // via CODEX_AUTH_PINNED_PROXY + standard proxy env vars.
         _ = env_map.swapRemove(vpn.store.config_path_env);
 
         try env_map.put("CODEX_HOME", isolated_home);
+        try env_map.put("CODEX_AUTH_PINNED_PROXY", direct_tunnel_url);
         try env_map.put("HTTP_PROXY", direct_tunnel_url);
         try env_map.put("HTTPS_PROXY", direct_tunnel_url);
         try env_map.put("ALL_PROXY", direct_tunnel_url);

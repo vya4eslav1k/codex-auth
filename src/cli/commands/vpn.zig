@@ -248,7 +248,10 @@ fn parseAccountsAdd(allocator: std.mem.Allocator, args: []const [:0]const u8) !t
     var profile_id: ?[]u8 = null;
     var keep = false;
     defer if (!keep) {
-        for (positionals) |p| if (p) |v| allocator.free(v);
+        for (positionals) |p| if (p) |v| {
+            std.crypto.secureZero(u8, v);
+            allocator.free(v);
+        };
         if (profile_id) |p| allocator.free(p);
     };
 
@@ -259,8 +262,9 @@ fn parseAccountsAdd(allocator: std.mem.Allocator, args: []const [:0]const u8) !t
         if (std.mem.eql(u8, arg, "--profile")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .vpn, "`--profile` requires a profile ID.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (profile_id) |old| allocator.free(old);
-            profile_id = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            profile_id = dup;
             continue;
         }
         if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn accounts add`.", .{arg});
@@ -336,11 +340,12 @@ fn parseAccountsLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         if (std.mem.eql(u8, arg, "--creds")) {
             i += 1;
             if (i >= args.len) return common.usageErrorResult(allocator, .vpn, "`--creds` requires a credential line.", .{});
+            const dup = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             if (creds_line) |old| {
-                @memset(old, 0);
+                std.crypto.secureZero(u8, old);
                 allocator.free(old);
             }
-            creds_line = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            creds_line = dup;
             continue;
         }
         if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn accounts login`.", .{arg});
@@ -348,6 +353,9 @@ fn parseAccountsLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         selector = try allocator.dupe(u8, arg);
     }
 
+    if (creds_line != null and (selector != null or all)) {
+        return common.usageErrorResult(allocator, .vpn, "`--creds` cannot be combined with a selector or `--all`.", .{});
+    }
     if (selector == null and creds_line == null and !all) all = true;
     keep = true;
     return .{ .command = .{ .vpn = .{ .accounts = .{ .login = .{

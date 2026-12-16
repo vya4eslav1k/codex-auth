@@ -817,6 +817,10 @@ fn launchMac(
     defer allocator.free(home_env);
     const cli_env = if (cli_path) |path| try allocator.print("{s}={s}", .{ codex_cli_path_env, path }) else null;
     defer if (cli_env) |value| allocator.free(value);
+    const vpn_cfg_raw = try registry.getNonEmptyEnvVarOwned(allocator, vpn.store.config_path_env);
+    defer if (vpn_cfg_raw) |v| allocator.free(v);
+    const vpn_cfg_env = if (vpn_cfg_raw) |v| try allocator.print("{s}={s}", .{ vpn.store.config_path_env, v }) else null;
+    defer if (vpn_cfg_env) |v| allocator.free(v);
     const gw_url = try resolveGatewayProxyUrlForAppAlloc(allocator, home);
     defer if (gw_url) |u| allocator.free(u);
     const http_proxy_env = if (gw_url) |u| try allocator.print("HTTP_PROXY={s}", .{u}) else null;
@@ -837,6 +841,7 @@ fn launchMac(
     try argv.append(allocator, "/usr/bin/open");
     try argv.appendSlice(allocator, &[_][]const u8{ "--env", home_env });
     if (cli_env) |value| try argv.appendSlice(allocator, &[_][]const u8{ "--env", value });
+    if (vpn_cfg_env) |value| try argv.appendSlice(allocator, &[_][]const u8{ "--env", value });
     if (http_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
     if (https_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });
     if (all_proxy_env) |v| try argv.appendSlice(allocator, &[_][]const u8{ "--env", v });

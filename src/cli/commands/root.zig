@@ -153,7 +153,10 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
                 },
                 .list => {},
             },
-            .totp => |t| allocator.free(t.target),
+            .totp => |t| {
+                std.crypto.secureZero(u8, t.target);
+                allocator.free(t.target);
+            },
             else => {},
         },
         .exec => |opts| {

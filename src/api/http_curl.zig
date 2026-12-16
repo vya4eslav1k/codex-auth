@@ -168,7 +168,7 @@ pub fn runCurlPostJsonCommandWithProxy(
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    try appendCurlBaseArgs(allocator, &argv, curl_executable);
+    try appendCurlBaseArgsWithTimeout(allocator, &argv, curl_executable, if (explicit_proxy != null) vpn_request_timeout_secs else request_timeout_secs);
 
     var curl_config = std.ArrayList(u8).empty;
     defer curl_config.deinit(allocator);
@@ -193,7 +193,7 @@ pub fn runCurlPostJsonCommandWithProxy(
         allocator,
         argv.items,
         curl_config.items,
-        child_process_timeout_ms_value,
+        if (explicit_proxy != null) vpn_child_process_timeout_ms_value else child_process_timeout_ms_value,
         if (clean_env) |*m| m else null,
         default_max_output_bytes,
     ) catch |err| switch (err) {
@@ -284,7 +284,7 @@ fn runCurlJsonCommandWithExecutableAndProxy(
 ) !HttpResult {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    try appendCurlBaseArgs(allocator, &argv, curl_executable);
+    try appendCurlBaseArgsWithTimeout(allocator, &argv, curl_executable, if (explicit_proxy != null) vpn_request_timeout_secs else request_timeout_secs);
 
     var curl_config = std.ArrayList(u8).empty;
     defer curl_config.deinit(allocator);
@@ -308,7 +308,7 @@ fn runCurlJsonCommandWithExecutableAndProxy(
         allocator,
         argv.items,
         curl_config.items,
-        child_process_timeout_ms_value,
+        if (explicit_proxy != null) vpn_child_process_timeout_ms_value else child_process_timeout_ms_value,
         if (clean_env) |*m| m else null,
         default_max_output_bytes,
     ) catch |err| switch (err) {
@@ -514,10 +514,14 @@ pub fn appendCurlConfig(
     }
 }
 
-fn appendCurlBaseArgs(
+const vpn_request_timeout_secs: []const u8 = "15";
+const vpn_child_process_timeout_ms_value: u64 = 18_000;
+
+fn appendCurlBaseArgsWithTimeout(
     allocator: std.mem.Allocator,
     argv: *std.ArrayList([]const u8),
     curl_executable: []const u8,
+    timeout_secs: []const u8,
 ) !void {
     try argv.appendSlice(allocator, &.{
         curl_executable,
@@ -526,7 +530,7 @@ fn appendCurlBaseArgs(
         "--show-error",
         "--location",
         "--max-time",
-        request_timeout_secs,
+        timeout_secs,
         "--output",
         "-",
         "--write-out",

@@ -259,19 +259,38 @@ pub fn fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(
         }
     }
 
-    var has_snapshot = false;
-    for (results) |result| {
-        if (result.snapshot != null) {
-            has_snapshot = true;
-            break;
+    // Only fetch reset credits for accounts whose usage probe actually succeeded (avoids cascading
+    // timeouts on slow/down VPN routes).
+    var succeeded_requests: std.ArrayList(@TypeOf(requests.items[0])) = .empty;
+    defer succeeded_requests.deinit(allocator);
+    const credit_req_index = try allocator.alloc(?usize, results.len);
+    defer allocator.free(credit_req_index);
+    @memset(credit_req_index, null);
+
+    for (request_indexes, 0..) |request_idx, result_idx| {
+        const unique_idx = request_idx orelse continue;
+        if (results[result_idx].snapshot == null) continue;
+        // Deduplicate by original unique_idx.
+        var mapped: ?usize = null;
+        for (0..result_idx) |prev| {
+            if (request_indexes[prev] != null and request_indexes[prev].? == unique_idx and credit_req_index[prev] != null) {
+                mapped = credit_req_index[prev];
+                break;
+            }
+        }
+        if (mapped) |m| {
+            credit_req_index[result_idx] = m;
+        } else {
+            credit_req_index[result_idx] = succeeded_requests.items.len;
+            try succeeded_requests.append(allocator, requests.items[unique_idx]);
         }
     }
-    if (!has_snapshot) return results;
+    if (succeeded_requests.items.len == 0) return results;
 
     var reset_credit_http_results = get_json_batch(
         allocator,
         default_reset_credits_endpoint,
-        requests.items,
+        succeeded_requests.items,
         max_concurrency,
     ) catch |err| {
         if (err == error.Canceled) {
@@ -282,10 +301,10 @@ pub fn fetchUsageForAuthPathsDetailedBatchWithProxiesAndRunner(
     };
     defer reset_credit_http_results.deinit(allocator);
 
-    for (request_indexes, 0..) |request_idx, result_idx| {
-        const unique_idx = request_idx orelse continue;
+    for (credit_req_index, 0..) |credit_idx_opt, result_idx| {
+        const credit_idx = credit_idx_opt orelse continue;
         if (results[result_idx].snapshot == null) continue;
-        const http_result = reset_credit_http_results.items[unique_idx];
+        const http_result = reset_credit_http_results.items[credit_idx];
         if (http_result.outcome != .ok or http_result.body.len == 0 or isNonSuccessStatus(http_result.status_code)) continue;
         const details = parseResetCreditResponse(allocator, http_result.body) catch null;
         if (details) |value| results[result_idx].snapshot.?.reset_credit = value;

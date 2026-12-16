@@ -45,14 +45,121 @@ fn readLineFromStdinAlloc(allocator: std.mem.Allocator, max_bytes: usize) !?[]u8
     return try line.toOwnedSlice(allocator);
 }
 
-fn consumeOneShotCredsFileAlloc(allocator: std.mem.Allocator) ?[]u8 {
+fn isSafeOneShotCredsPath(allocator: std.mem.Allocator, codex_home: []const u8, candidate: []const u8) bool {
+    const runtime_dir = vpn.store.runtimeDirAlloc(allocator, codex_home) catch return false;
+    defer allocator.free(runtime_dir);
+    const dir_part = std.Io.Dir.path.dirname(candidate) orelse return false;
+    const base = std.Io.Dir.path.basename(candidate);
+    if (!std.mem.startsWith(u8, base, "term-") or !std.mem.endsWith(u8, base, ".creds")) return false;
+    if (std.mem.findAny(u8, base, "/\\") != null or std.mem.find(u8, base, "..") != null) return false;
+    const real_runtime = app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), runtime_dir) catch
+        allocator.dupe(u8, runtime_dir) catch return false;
+    defer allocator.free(real_runtime);
+    const real_dir = app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), dir_part) catch
+        allocator.dupe(u8, dir_part) catch return false;
+    defer allocator.free(real_dir);
+    return std.mem.eql(u8, real_runtime, real_dir);
+}
+
+fn consumeOneShotCredsFileAlloc(allocator: std.mem.Allocator, codex_home: []const u8) ?[]u8 {
     const path = (registry.getNonEmptyEnvVarOwned(allocator, "CODEX_AUTH_LOGIN_CREDS_FILE") catch return null) orelse return null;
     defer allocator.free(path);
+    if (!isSafeOneShotCredsPath(allocator, codex_home, path)) return null;
     defer std.Io.Dir.cwd().deleteFile(app_runtime.io(), path) catch {};
 
     var file = std.Io.Dir.cwd().openFile(app_runtime.io(), path, .{}) catch return null;
     defer file.close(app_runtime.io());
     return registry.readFileAlloc(file, allocator, 16 * 1024) catch null;
+}
+
+fn serializeOneShotCredsJsonAlloc(
+    allocator: std.mem.Allocator,
+    email: ?[]const u8,
+    password: ?[]const u8,
+    totp_secret: ?[]const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer {
+        std.crypto.secureZero(u8, out.written());
+        out.deinit();
+    }
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    if (email) |e| {
+        if (e.len > 0) {
+            try jw.objectField("email");
+            try jw.write(e);
+        }
+    }
+    if (password) |p| {
+        if (p.len > 0) {
+            try jw.objectField("password");
+            try jw.write(p);
+        }
+    }
+    if (totp_secret) |s| {
+        if (s.len > 0) {
+            try jw.objectField("totp_secret");
+            try jw.write(s);
+        }
+    }
+    try jw.endObject();
+    return try out.toOwnedSlice();
+}
+
+fn parseOneShotOrFlexibleCreds(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    out_email: *?[]u8,
+    out_password: *?[]u8,
+    out_totp: *?[]u8,
+) !void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+
+    if (trimmed[0] == '{') {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed_val| {
+            var parsed = parsed_val;
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                const obj = parsed.value.object;
+                if (obj.get("email")) |v| if (v == .string and v.string.len > 0) {
+                    const dup = try allocator.dupe(u8, v.string);
+                    if (out_email.*) |old| allocator.free(old);
+                    out_email.* = dup;
+                };
+                if (obj.get("password")) |v| if (v == .string and v.string.len > 0) {
+                    const dup = try allocator.dupe(u8, v.string);
+                    freeSecretOpt(allocator, out_password);
+                    out_password.* = dup;
+                };
+                if (obj.get("totp_secret")) |v| if (v == .string and v.string.len > 0) {
+                    const dup = try allocator.dupe(u8, v.string);
+                    freeSecretOpt(allocator, out_totp);
+                    out_totp.* = dup;
+                };
+                return;
+            }
+        } else |_| {}
+    }
+
+    var parsed = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, trimmed, false);
+    defer parsed.deinit(allocator);
+    if (parsed.email.len > 0) {
+        const dup = try allocator.dupe(u8, parsed.email);
+        if (out_email.*) |old| allocator.free(old);
+        out_email.* = dup;
+    }
+    if (parsed.password.len > 0) {
+        const dup = try allocator.dupe(u8, parsed.password);
+        freeSecretOpt(allocator, out_password);
+        out_password.* = dup;
+    }
+    if (parsed.totp_secret.len > 0) {
+        const dup = try allocator.dupe(u8, parsed.totp_secret);
+        freeSecretOpt(allocator, out_totp);
+        out_totp.* = dup;
+    }
 }
 
 fn profileAlreadyHasSavedCreds(allocator: std.mem.Allocator, codex_home: []const u8, profile_id_or_email: []const u8) bool {
@@ -67,7 +174,7 @@ fn profileAlreadyHasSavedCreds(allocator: std.mem.Allocator, codex_home: []const
 
 fn freeSecretOpt(allocator: std.mem.Allocator, opt: *?[]u8) void {
     if (opt.*) |v| {
-        @memset(v, 0);
+        std.crypto.secureZero(u8, v);
         allocator.free(v);
         opt.* = null;
     }
@@ -82,36 +189,32 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
     defer freeSecretOpt(allocator, &resolved_totp);
 
     // 1. Load optional one-shot credentials file (used when launched via `--terminal` without saved email).
-    const file_creds = consumeOneShotCredsFileAlloc(allocator);
+    const file_creds = consumeOneShotCredsFileAlloc(allocator, codex_home);
     defer if (file_creds) |c| {
-        @memset(c, 0);
+        std.crypto.secureZero(u8, c);
         allocator.free(c);
     };
 
     const raw_creds_source: ?[]const u8 = opts.creds_line orelse file_creds;
     if (raw_creds_source) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            var parsed = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, trimmed, false);
-            defer parsed.deinit(allocator);
-            if (parsed.email.len > 0) resolved_email = try allocator.dupe(u8, parsed.email);
-            if (parsed.password.len > 0) resolved_password = try allocator.dupe(u8, parsed.password);
-            if (parsed.totp_secret.len > 0) resolved_totp = try allocator.dupe(u8, parsed.totp_secret);
-        }
+        try parseOneShotOrFlexibleCreds(allocator, raw, &resolved_email, &resolved_password, &resolved_totp);
     }
 
-    // 2. Explicit flags override parsed credentials if supplied.
+    // 2. Explicit flags override parsed credentials if supplied (allocate before freeing to avoid OOM double-free).
     if (opts.email) |e| {
+        const dup = try allocator.dupe(u8, e);
         if (resolved_email) |old| allocator.free(old);
-        resolved_email = try allocator.dupe(u8, e);
+        resolved_email = dup;
     }
     if (opts.password) |p| {
+        const dup = try allocator.dupe(u8, p);
         freeSecretOpt(allocator, &resolved_password);
-        resolved_password = try allocator.dupe(u8, p);
+        resolved_password = dup;
     }
     if (opts.totp_secret) |s| {
+        const dup = try allocator.dupe(u8, s);
         freeSecretOpt(allocator, &resolved_totp);
-        resolved_totp = try allocator.dupe(u8, s);
+        resolved_totp = dup;
     }
 
     if (resolved_totp) |sec| {
@@ -143,40 +246,52 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
             }
             const a = &assigned.items[0];
             try vpn_workflow.launchLoginTerminalForProfile(allocator, codex_home, self_exe, a.profile_id, opts.no_activate);
-            try out.print("Opened terminal: {s} -> {s} (pinned IP {s}) | 2FA: {s}\n", .{
+            try out.print("Opened terminal: {s} -> {s} (pinned IP {s})\n", .{
                 a.email,
                 a.profile_id,
                 a.pinned_egress_ip,
-                if (resolved_totp != null and resolved_totp.?.len > 0) "configured" else "none",
             });
             try out.flush();
             return;
         }
 
         if (opts.vpn_profile_id) |pid| {
+            // Resolve and validate the requested VPN profile against the store before writing any launcher.
+            var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
+            defer allocator.free(loaded.path);
+            defer loaded.store.deinit(allocator);
+            const prof = loaded.store.findProfileByIdConst(pid) orelse
+                loaded.store.findProfileByEmailConst(pid) orelse
+                return error.VpnProfileNotFound;
+            if (!vpn.store.isValidProfileId(prof.id)) return error.InvalidVpnProfileId;
+
             if (resolved_password == null and resolved_totp == null) {
-                try vpn_workflow.launchLoginTerminalForProfile(allocator, codex_home, self_exe, pid, opts.no_activate);
-                try out.print("Opened terminal for VPN profile {s}.\n", .{pid});
+                try vpn_workflow.launchLoginTerminalForProfile(allocator, codex_home, self_exe, prof.id, opts.no_activate);
+                try out.print("Opened terminal for VPN profile {s}.\n", .{prof.id});
                 try out.flush();
                 return;
             }
+            const adhoc_json = try serializeOneShotCredsJsonAlloc(allocator, resolved_email, resolved_password, resolved_totp);
+            defer {
+                std.crypto.secureZero(u8, adhoc_json);
+                allocator.free(adhoc_json);
+            }
+            try vpn_workflow.launchLoginTerminalAdHoc(allocator, codex_home, self_exe, prof.id, opts.no_activate, adhoc_json);
+            try out.print("Opened isolated login terminal window for VPN profile {s}.\n", .{prof.id});
+            try out.flush();
+            return;
         }
 
         var adhoc_payload: ?[]u8 = null;
         defer freeSecretOpt(allocator, &adhoc_payload);
-        if (raw_creds_source) |raw| {
-            adhoc_payload = try allocator.dupe(u8, raw);
-        } else if (resolved_password != null or resolved_totp != null) {
-            adhoc_payload = try allocator.print("{s} | {s}", .{
-                resolved_password orelse "",
-                resolved_totp orelse "",
-            });
+        if (resolved_email != null or resolved_password != null or resolved_totp != null) {
+            adhoc_payload = try serializeOneShotCredsJsonAlloc(allocator, resolved_email, resolved_password, resolved_totp);
         }
         try vpn_workflow.launchLoginTerminalAdHoc(
             allocator,
             codex_home,
             self_exe,
-            opts.vpn_profile_id,
+            null,
             opts.no_activate,
             adhoc_payload,
         );
@@ -205,7 +320,7 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
             if (maybe_line == null) break;
             const line_owned = maybe_line.?;
             defer {
-                @memset(line_owned, 0);
+                std.crypto.secureZero(u8, line_owned);
                 allocator.free(line_owned);
             }
             const trimmed = std.mem.trim(u8, line_owned, " \t\r\n");
@@ -322,19 +437,19 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
             try registry.upsertAccount(allocator, &reg, record);
             if (should_activate) {
                 try registry.setActiveAccountKey(allocator, &reg, record_key);
+                try registry.copyManagedFile(login_auth_path, auth_path);
             }
             try registry.saveRegistry(allocator, codex_home, &reg);
         }
 
         if (reserved_vpn) |*vpn_info| {
-            try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id);
+            var committed = try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id, should_activate);
+            defer if (committed) |*c| c.deinit(allocator);
             reservation_committed = true;
+            const effective_pid = if (committed) |*c| c.profile_id else vpn_info.profile_id;
             if (resolved_email != null or resolved_password != null or resolved_totp != null) {
-                persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, resolved_email, resolved_password, resolved_totp);
+                persistAdHocProfileCredentials(allocator, codex_home, effective_pid, resolved_email, resolved_password, resolved_totp);
             }
-        }
-        if (should_activate) {
-            try registry.copyManagedFile(login_auth_path, auth_path);
         }
         return;
     }
@@ -347,47 +462,79 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
     try registry.ensureAccountsDir(allocator, codex_home);
     try registry.copyManagedFile(login_auth_path, dest);
 
+    // Sync any prior active auth BEFORE taking StoreLock (syncActiveAccountFromAuth may touch VPN for API keys).
+    var pre_reg = try registry.loadRegistry(allocator, codex_home);
+    defer pre_reg.deinit(allocator);
+    if (pre_reg.accounts.items.len > 0 and !opts.no_activate) {
+        if (try registry.syncActiveAccountFromAuth(allocator, codex_home, &pre_reg)) {
+            try registry.saveRegistry(allocator, codex_home, &pre_reg);
+        }
+    }
+
     var should_activate = !opts.no_activate;
+    if (pre_reg.active_account_key == null) should_activate = true;
+
+    // Fetch workspace account names OUTSIDE StoreLock using the ALREADY-VERIFIED login tunnel port
+    // (avoids StoreLock self-deadlock AND avoids double-binding a second VPN profile!).
+    var refreshed_reg_names_buf: ?registry.Registry = null;
+    defer if (refreshed_reg_names_buf) |*r| r.deinit(allocator);
+
     {
         var lock = try vpn.store.StoreLock.acquire(allocator, codex_home);
         defer lock.release();
 
         var reg = try registry.loadRegistry(allocator, codex_home);
         defer reg.deinit(allocator);
-        if (reg.accounts.items.len > 0 and !opts.no_activate) {
-            _ = try registry.syncActiveAccountFromAuth(allocator, codex_home, &reg);
-        }
         if (reg.active_account_key == null) should_activate = true;
 
         const record = try registry.accountFromAuth(allocator, "", &info);
         try registry.upsertAccount(allocator, &reg, record);
         if (should_activate) {
             try registry.setActiveAccountKey(allocator, &reg, record_key);
+            // Write auth.json BEFORE commitLoginProfileBinding activates Mode-2 gateway for this account!
+            try registry.copyManagedFile(login_auth_path, auth_path);
         }
         if (reserved_vpn == null) {
             _ = try refreshAccountNamesAfterLogin(allocator, &reg, &info, defaultAccountFetcher);
-        } else {
-            _ = account_names.refreshAccountNamesForAuthInfoIsolated(allocator, codex_home, &reg, &info) catch {};
         }
         try registry.saveRegistry(allocator, codex_home, &reg);
     }
 
+    var committed_route: ?vpn.manager.CommittedLoginRoute = null;
+    defer if (committed_route) |*c| c.deinit(allocator);
     if (reserved_vpn) |*vpn_info| {
-        try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id);
+        committed_route = try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id, should_activate);
         reservation_committed = true;
+        const effective_pid = if (committed_route) |*c| c.profile_id else vpn_info.profile_id;
         if (resolved_email != null or resolved_password != null or resolved_totp != null) {
-            persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, resolved_email orelse email, resolved_password, resolved_totp);
+            persistAdHocProfileCredentials(allocator, codex_home, effective_pid, resolved_email orelse email, resolved_password, resolved_totp);
         }
-    }
-    if (should_activate) {
-        try registry.copyManagedFile(login_auth_path, auth_path);
+
+        // Now refresh workspace account names via the bound VPN proxy OUTSIDE StoreLock.
+        if (proxy_port) |p| {
+            const p_url = allocator.print("http://127.0.0.1:{d}", .{p}) catch null;
+            defer if (p_url) |u| allocator.free(u);
+            if (p_url) |u| {
+                var reg_names = registry.loadRegistry(allocator, codex_home) catch null;
+                defer if (reg_names) |*r| r.deinit(allocator);
+                if (reg_names) |*r| {
+                    if (account_names.refreshAccountNamesForAuthInfoWithProxy(allocator, r, &info, u) catch false) {
+                        var lock = vpn.store.StoreLock.acquire(allocator, codex_home) catch null;
+                        defer if (lock) |*l| l.release();
+                        registry.saveRegistry(allocator, codex_home, r) catch {};
+                    }
+                }
+            }
+        }
     }
 
     if (use_clean_browser or reserved_vpn != null) {
         var stderr_io: io_util.Stderr = undefined;
         stderr_io.init();
         const out = stderr_io.out();
-        if (reserved_vpn) |*vpn_info| {
+        if (committed_route) |*c| {
+            try out.print("Logged in: {s} | VPN: {s} ({s})\n", .{ email, c.profile_id, c.pinned_egress_ip });
+        } else if (reserved_vpn) |*vpn_info| {
             try out.print("Logged in: {s} | VPN: {s} ({s})\n", .{ email, vpn_info.profile_id, vpn_info.pinned_egress_ip });
         } else {
             try out.print("Logged in: {s}\n", .{email});
@@ -409,6 +556,12 @@ fn persistAdHocProfileCredentials(
     var loaded = (vpn.store.loadStoreForCodexHome(allocator, codex_home) catch return) orelse return;
     defer allocator.free(loaded.path);
     defer loaded.store.deinit(allocator);
-    loaded.store.setProfileCredentials(allocator, profile_id, email, password, totp_secret) catch return;
+    loaded.store.setProfileCredentials(
+        allocator,
+        profile_id,
+        email,
+        if (password) |p| (if (p.len > 0) p else null) else null,
+        if (totp_secret) |s| (if (s.len > 0) s else null) else null,
+    ) catch return;
     vpn.store.saveStore(allocator, loaded.path, &loaded.store) catch {};
 }

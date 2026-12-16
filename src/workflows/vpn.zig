@@ -198,13 +198,17 @@ fn handleBind(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.ty
     const account_key = try resolveAccountSelectorAlloc(allocator, codex_home, opts.selector);
     defer allocator.free(account_key);
 
+    var lock = try vpn.store.StoreLock.acquire(allocator, codex_home);
+    defer lock.release();
+
     var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
     defer allocator.free(loaded.path);
     defer loaded.store.deinit(allocator);
 
-    const profile_id = if (opts.profile_id) |pid|
-        try allocator.dupe(u8, pid)
-    else blk: {
+    const profile_id = if (opts.profile_id) |pid| blk: {
+        if (!vpn.store.isValidProfileId(pid)) return error.InvalidVpnProfileId;
+        break :blk try allocator.dupe(u8, pid);
+    } else blk: {
         const idx = loaded.store.findBestAvailableProfileIndex(account_key, null) orelse return error.VpnNoAvailableProfile;
         break :blk try allocator.dupe(u8, loaded.store.profiles.items[idx].id);
     };
@@ -396,6 +400,9 @@ fn handleEnv(allocator: std.mem.Allocator, codex_home: []const u8, selector: ?[]
 }
 
 fn handleToggle(allocator: std.mem.Allocator, codex_home: []const u8, enabled: bool) !void {
+    var lock = try vpn.store.StoreLock.acquire(allocator, codex_home);
+    defer lock.release();
+
     var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
     defer allocator.free(loaded.path);
     defer loaded.store.deinit(allocator);
@@ -479,7 +486,10 @@ fn handleAccountsImport(allocator: std.mem.Allocator, codex_home: []const u8, pa
         defer file.close(app_runtime.io());
         break :blk try registry.readFileAlloc(file, allocator, 8 * 1024 * 1024);
     };
-    defer allocator.free(raw_text);
+    defer {
+        std.crypto.secureZero(u8, raw_text);
+        allocator.free(raw_text);
+    }
 
     var inputs = try vpn.manager.parseBatchCredentialsAlloc(allocator, raw_text);
     defer {
@@ -566,25 +576,32 @@ fn shellQuoteSingleAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 
     return try out.toOwnedSlice(allocator);
 }
 
+fn canonicalPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), path) catch
+        try allocator.dupe(u8, path);
+}
+
 fn appendAutoCloseScriptTrailer(allocator: std.mem.Allocator, script: *std.ArrayList(u8)) !void {
     try script.appendSlice(allocator, "echo \"\"\n");
     try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
     try script.appendSlice(allocator, "  echo \"Login finished successfully. Closing window...\"\n");
     try script.appendSlice(allocator, "  if [ -n \"$my_tty\" ] && [ \"${TERM_PROGRAM:-}\" = \"Apple_Terminal\" ]; then\n");
-    try script.appendSlice(allocator, "    (sleep 0.5; /usr/bin/osascript \\\n");
-    try script.appendSlice(allocator, "      -e 'on run argv' \\\n");
-    try script.appendSlice(allocator, "      -e 'set targetTty to item 1 of argv' \\\n");
-    try script.appendSlice(allocator, "      -e 'tell application \"Terminal\"' \\\n");
-    try script.appendSlice(allocator, "      -e '  repeat with w in windows' \\\n");
-    try script.appendSlice(allocator, "      -e '    repeat with t in tabs of w' \\\n");
-    try script.appendSlice(allocator, "      -e '      if (tty of t as text) is targetTty then' \\\n");
-    try script.appendSlice(allocator, "      -e '        close w saving no' \\\n");
-    try script.appendSlice(allocator, "      -e '        return' \\\n");
-    try script.appendSlice(allocator, "      -e '      end if' \\\n");
-    try script.appendSlice(allocator, "      -e '    end repeat' \\\n");
-    try script.appendSlice(allocator, "      -e '  end repeat' \\\n");
-    try script.appendSlice(allocator, "      -e 'end tell' \\\n");
-    try script.appendSlice(allocator, "      -e 'end run' \"$my_tty\" >/dev/null 2>&1) &\n");
+    try script.appendSlice(allocator, "    nohup sh -c 'sleep 0.5; /usr/bin/osascript \\\n");
+    try script.appendSlice(allocator, "      -e \"on run argv\" \\\n");
+    try script.appendSlice(allocator, "      -e \"set targetTty to item 1 of argv\" \\\n");
+    try script.appendSlice(allocator, "      -e \"tell application \\\"Terminal\\\"\" \\\n");
+    try script.appendSlice(allocator, "      -e \"  repeat with w in windows\" \\\n");
+    try script.appendSlice(allocator, "      -e \"    repeat with t in tabs of w\" \\\n");
+    try script.appendSlice(allocator, "      -e \"      if (tty of t as text) is targetTty then\" \\\n");
+    try script.appendSlice(allocator, "      -e \"        if (count of tabs of w) is 1 then\" \\\n");
+    try script.appendSlice(allocator, "      -e \"          close w saving no\" \\\n");
+    try script.appendSlice(allocator, "      -e \"        end if\" \\\n");
+    try script.appendSlice(allocator, "      -e \"        return\" \\\n");
+    try script.appendSlice(allocator, "      -e \"      end if\" \\\n");
+    try script.appendSlice(allocator, "      -e \"    end repeat\" \\\n");
+    try script.appendSlice(allocator, "      -e \"  end repeat\" \\\n");
+    try script.appendSlice(allocator, "      -e \"end tell\" \\\n");
+    try script.appendSlice(allocator, "      -e \"end run\" \"$1\"' _ \"$my_tty\" </dev/null >/dev/null 2>&1 &\n");
     try script.appendSlice(allocator, "  fi\n");
     try script.appendSlice(allocator, "  exit 0\n");
     try script.appendSlice(allocator, "else\n");
@@ -594,8 +611,7 @@ fn appendAutoCloseScriptTrailer(allocator: std.mem.Allocator, script: *std.Array
 }
 
 /// Launch a dedicated Terminal window on macOS for one profile's login flow.
-/// Uses a private 0700 `.command` launcher script so NO passwords/secrets ever appear in `argv`,
-/// and avoids macOS TCC AppleEvents prompts.
+/// Uses a private 0700 `.command` launcher script so NO passwords/secrets ever appear in `argv`.
 pub fn launchLoginTerminalForProfile(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
@@ -606,17 +622,22 @@ pub fn launchLoginTerminalForProfile(
     if (comptime builtin.target.os.tag != .macos) {
         return error.MacAppPlatformRequiresMacOS;
     }
+    if (!vpn.store.isValidProfileId(profile_id)) return error.InvalidVpnProfileId;
 
-    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, codex_home);
+    const abs_home = try canonicalPathAlloc(allocator, codex_home);
+    defer allocator.free(abs_home);
+    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, abs_home);
     defer allocator.free(runtime_dir);
     try registry.ensurePrivateDir(runtime_dir);
 
-    const script_name = try allocator.print("login-term-{s}.command", .{profile_id});
+    const uniq = try vpn.browser_login.generateUniqueDirNameAlloc(allocator, "term");
+    defer allocator.free(uniq);
+    const script_name = try allocator.print("login-{s}.command", .{uniq});
     defer allocator.free(script_name);
     const script_path = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, script_name });
     defer allocator.free(script_path);
 
-    const q_home = try shellQuoteSingleAlloc(allocator, codex_home);
+    const q_home = try shellQuoteSingleAlloc(allocator, abs_home);
     defer allocator.free(q_home);
     const q_exe = try shellQuoteSingleAlloc(allocator, self_exe);
     defer allocator.free(q_exe);
@@ -625,12 +646,15 @@ pub fn launchLoginTerminalForProfile(
 
     const env_cfg = try registry.getNonEmptyEnvVarOwned(allocator, vpn.store.config_path_env);
     defer if (env_cfg) |v| allocator.free(v);
-    const q_cfg = if (env_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
+    const abs_cfg = if (env_cfg) |v| try canonicalPathAlloc(allocator, v) else null;
+    defer if (abs_cfg) |v| allocator.free(v);
+    const q_cfg = if (abs_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
     defer if (q_cfg) |v| allocator.free(v);
 
     var script = std.ArrayList(u8).empty;
     defer script.deinit(allocator);
     try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.appendSlice(allocator, "trap 'rm -f \"$0\"' EXIT HUP INT TERM\n");
     try script.appendSlice(allocator, "my_tty=\"$(tty 2>/dev/null || true)\"\n");
     try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
     if (q_cfg) |cfg_val| {
@@ -646,6 +670,8 @@ pub fn launchLoginTerminalForProfile(
     try appendAutoCloseScriptTrailer(allocator, &script);
 
     try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
+    errdefer std.Io.Dir.cwd().deleteFile(app_runtime.io(), script_path) catch {};
+
     const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
     defer allocator.free(chmod_z);
     @memcpy(chmod_z, script_path);
@@ -661,7 +687,11 @@ pub fn launchLoginTerminalForProfile(
         .stdout = .ignore,
         .stderr = .ignore,
     });
-    _ = try child.wait(app_runtime.io());
+    const term = try child.wait(app_runtime.io());
+    switch (term) {
+        .exited => |code| if (code != 0) return error.TerminalLaunchFailed,
+        else => return error.TerminalLaunchFailed,
+    }
 }
 
 /// Launch a dedicated Terminal window on macOS for an interactive or ad-hoc login.
@@ -678,8 +708,13 @@ pub fn launchLoginTerminalAdHoc(
     if (comptime builtin.target.os.tag != .macos) {
         return error.MacAppPlatformRequiresMacOS;
     }
+    if (profile_id) |pid| {
+        if (!vpn.store.isValidProfileId(pid)) return error.InvalidVpnProfileId;
+    }
 
-    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, codex_home);
+    const abs_home = try canonicalPathAlloc(allocator, codex_home);
+    defer allocator.free(abs_home);
+    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, abs_home);
     defer allocator.free(runtime_dir);
     try registry.ensurePrivateDir(runtime_dir);
 
@@ -688,6 +723,7 @@ pub fn launchLoginTerminalAdHoc(
 
     var creds_file_path: ?[]u8 = null;
     defer if (creds_file_path) |p| allocator.free(p);
+    errdefer if (creds_file_path) |p| std.Io.Dir.cwd().deleteFile(app_runtime.io(), p) catch {};
     if (creds_line) |raw| {
         if (raw.len > 0) {
             const fname = try allocator.print("{s}.creds", .{uniq});
@@ -702,19 +738,22 @@ pub fn launchLoginTerminalAdHoc(
     const script_path = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, script_name });
     defer allocator.free(script_path);
 
-    const q_home = try shellQuoteSingleAlloc(allocator, codex_home);
+    const q_home = try shellQuoteSingleAlloc(allocator, abs_home);
     defer allocator.free(q_home);
     const q_exe = try shellQuoteSingleAlloc(allocator, self_exe);
     defer allocator.free(q_exe);
 
     const env_cfg = try registry.getNonEmptyEnvVarOwned(allocator, vpn.store.config_path_env);
     defer if (env_cfg) |v| allocator.free(v);
-    const q_cfg = if (env_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
+    const abs_cfg = if (env_cfg) |v| try canonicalPathAlloc(allocator, v) else null;
+    defer if (abs_cfg) |v| allocator.free(v);
+    const q_cfg = if (abs_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
     defer if (q_cfg) |v| allocator.free(v);
 
     var script = std.ArrayList(u8).empty;
     defer script.deinit(allocator);
     try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.appendSlice(allocator, "trap 'rm -f \"$0\" \"${CODEX_AUTH_LOGIN_CREDS_FILE:-}\"' EXIT HUP INT TERM\n");
     try script.appendSlice(allocator, "my_tty=\"$(tty 2>/dev/null || true)\"\n");
     try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
     if (q_cfg) |cfg_val| {
@@ -737,10 +776,11 @@ pub fn launchLoginTerminalAdHoc(
     }
     try script.appendSlice(allocator, "\n");
     try script.appendSlice(allocator, "code=$?\n");
-    try script.appendSlice(allocator, "rm -f \"$0\" \"${CODEX_AUTH_LOGIN_CREDS_FILE:-}\"\n");
     try appendAutoCloseScriptTrailer(allocator, &script);
 
     try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
+    errdefer std.Io.Dir.cwd().deleteFile(app_runtime.io(), script_path) catch {};
+
     const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
     defer allocator.free(chmod_z);
     @memcpy(chmod_z, script_path);
@@ -756,7 +796,11 @@ pub fn launchLoginTerminalAdHoc(
         .stdout = .ignore,
         .stderr = .ignore,
     });
-    _ = try child.wait(app_runtime.io());
+    const term = try child.wait(app_runtime.io());
+    switch (term) {
+        .exited => |code| if (code != 0) return error.TerminalLaunchFailed,
+        else => return error.TerminalLaunchFailed,
+    }
 }
 
 fn handleAccountsLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsLoginOptions) !void {
@@ -826,6 +870,18 @@ fn handleAccountsLogin(allocator: std.mem.Allocator, codex_home: []const u8, opt
         const email = p.account_email orelse continue;
         if (opts.selector) |sel| {
             if (!std.ascii.eqlIgnoreCase(email, sel) and !std.mem.eql(u8, p.id, sel)) continue;
+            if (p.status == .ip_changed) return error.VpnIpMismatch;
+        } else {
+            // `--all` batch login only opens terminals for healthy pending-login profiles.
+            if (p.status != .healthy) continue;
+            var already_logged_in = false;
+            for (loaded.store.bindings.items) |*b| {
+                if (std.mem.eql(u8, b.profile_id, p.id)) {
+                    already_logged_in = true;
+                    break;
+                }
+            }
+            if (already_logged_in) continue;
         }
         try targets.append(allocator, .{
             .profile_id = try allocator.dupe(u8, p.id),

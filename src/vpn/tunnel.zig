@@ -10,6 +10,7 @@ const pull_mod = @import("pull.zig");
 pub const health_cache_ttl_secs: i64 = 60;
 
 pub fn profileConfigPathAlloc(allocator: std.mem.Allocator, codex_home: []const u8, profile_id: []const u8) ![]u8 {
+    if (!store_mod.isValidProfileId(profile_id)) return error.InvalidVpnProfileId;
     const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
     defer allocator.free(runtime_dir);
     const filename = try allocator.print("xray-{s}.json", .{profile_id});
@@ -18,6 +19,7 @@ pub fn profileConfigPathAlloc(allocator: std.mem.Allocator, codex_home: []const 
 }
 
 pub fn profilePidPathAlloc(allocator: std.mem.Allocator, codex_home: []const u8, profile_id: []const u8) ![]u8 {
+    if (!store_mod.isValidProfileId(profile_id)) return error.InvalidVpnProfileId;
     const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
     defer allocator.free(runtime_dir);
     const filename = try allocator.print("xray-{s}.pid", .{profile_id});
@@ -125,6 +127,8 @@ pub fn ensureProfileTunnel(
     verify_ip: bool,
     force_probe: bool,
 ) !void {
+    if (!store_mod.isValidProfileId(profile.id)) return error.InvalidVpnProfileId;
+    if (profile.status == .ip_changed) return error.VpnIpMismatch;
     if (profile.local_http_port == 0) return error.InvalidVpnProfilePort;
 
     const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);

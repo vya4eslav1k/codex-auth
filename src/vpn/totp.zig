@@ -32,6 +32,28 @@ pub const TotpCode = struct {
     }
 };
 
+fn percentDecodeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        if (input[i] == '%' and i + 2 < input.len) {
+            const hi = std.fmt.charToDigit(input[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(input[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                try out.append(allocator, (@as(u8, hi.?) << 4) | @as(u8, lo.?));
+                i += 2;
+                continue;
+            }
+        }
+        try out.append(allocator, input[i]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Parse either a raw Base32 secret (e.g. `JBSW Y3DP EHPK 3PXP`) or an
 /// `otpauth://totp/...?...` URI into decoded secret bytes and TOTP parameters.
 pub fn parseSecretOrUriAlloc(allocator: std.mem.Allocator, raw_input: []const u8) !TotpConfig {
@@ -39,10 +61,18 @@ pub fn parseSecretOrUriAlloc(allocator: std.mem.Allocator, raw_input: []const u8
     if (trimmed.len == 0) return error.InvalidTotpSecret;
 
     if (std.ascii.startsWithIgnoreCase(trimmed, "otpauth://")) {
-        const q_idx = std.mem.findScalar(u8, trimmed, '?') orelse return error.InvalidTotpSecret;
-        const query = trimmed[q_idx + 1 ..];
+        if (!std.ascii.startsWithIgnoreCase(trimmed, "otpauth://totp/")) {
+            return error.InvalidTotpSecret;
+        }
+        const without_frag = if (std.mem.findScalar(u8, trimmed, '#')) |hash| trimmed[0..hash] else trimmed;
+        const q_idx = std.mem.findScalar(u8, without_frag, '?') orelse return error.InvalidTotpSecret;
+        const query = without_frag[q_idx + 1 ..];
 
-        var secret_b32: ?[]const u8 = null;
+        var secret_b32: ?[]u8 = null;
+        defer if (secret_b32) |v| {
+            std.crypto.secureZero(u8, v);
+            allocator.free(v);
+        };
         var digits: u8 = 6;
         var period: u32 = 30;
         var algorithm: Algorithm = .sha1;
@@ -51,9 +81,19 @@ pub fn parseSecretOrUriAlloc(allocator: std.mem.Allocator, raw_input: []const u8
         while (it.next()) |pair| {
             const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
             const key = pair[0..eq];
-            const val = pair[eq + 1 ..];
+            const raw_val = pair[eq + 1 ..];
+            const val = try percentDecodeAlloc(allocator, raw_val);
+            defer {
+                std.crypto.secureZero(u8, val);
+                allocator.free(val);
+            }
             if (std.ascii.eqlIgnoreCase(key, "secret")) {
-                secret_b32 = val;
+                const dup = try allocator.dupe(u8, val);
+                if (secret_b32) |old| {
+                    std.crypto.secureZero(u8, old);
+                    allocator.free(old);
+                }
+                secret_b32 = dup;
             } else if (std.ascii.eqlIgnoreCase(key, "digits")) {
                 const parsed = std.fmt.parseInt(u8, val, 10) catch return error.InvalidTotpSecret;
                 if (parsed < 6 or parsed > 8) return error.InvalidTotpSecret;
@@ -97,7 +137,10 @@ pub fn parseSecretOrUriAlloc(allocator: std.mem.Allocator, raw_input: []const u8
 /// RFC 4648 Base32 decoder (case-insensitive, ignores spaces, hyphens, and '=' padding).
 pub fn decodeBase32Alloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
 
     var bit_buf: u32 = 0;
     var bit_count: u5 = 0;

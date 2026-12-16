@@ -176,8 +176,6 @@ pub fn refreshAccountNamesForAuthInfoIsolated(
 ) !bool {
     const chatgpt_user_id = info.chatgpt_user_id orelse return false;
     if (!shouldRefreshWorkspaceAccountNamesForUserScopeWithAccountApiEnabled(reg, chatgpt_user_id, reg.api.account)) return false;
-    const access_token = info.access_token orelse return false;
-    const chatgpt_account_id = info.chatgpt_account_id orelse return false;
     const record_key = info.record_key orelse return false;
 
     const proxy_url = (vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(allocator, codex_home, record_key, false) catch |err| {
@@ -185,6 +183,20 @@ pub fn refreshAccountNamesForAuthInfoIsolated(
         return false;
     }) orelse return false;
     defer allocator.free(proxy_url);
+
+    return try refreshAccountNamesForAuthInfoWithProxy(allocator, reg, info, proxy_url);
+}
+
+pub fn refreshAccountNamesForAuthInfoWithProxy(
+    allocator: std.mem.Allocator,
+    reg: *registry.Registry,
+    info: *const auth.AuthInfo,
+    proxy_url: []const u8,
+) !bool {
+    const chatgpt_user_id = info.chatgpt_user_id orelse return false;
+    if (!shouldRefreshWorkspaceAccountNamesForUserScopeWithAccountApiEnabled(reg, chatgpt_user_id, reg.api.account)) return false;
+    const access_token = info.access_token orelse return false;
+    const chatgpt_account_id = info.chatgpt_account_id orelse return false;
 
     const result = account_api.fetchAccountsForTokenDetailedWithProxy(
         allocator,

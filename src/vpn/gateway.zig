@@ -496,6 +496,18 @@ const ConnThreadArg = struct {
 
 /// Run the Hermetic Local Session Gateway server in the foreground.
 /// Listens strictly on 127.0.0.1:<port> — never affects system proxy or other processes.
+const max_gateway_workers: usize = 256;
+
+fn setSocketTimeoutSeconds(stream: std.Io.net.Stream, secs: u32) void {
+    if (comptime builtin.target.os.tag == .windows) return;
+    const tv = std.c.timeval{
+        .sec = @intCast(secs),
+        .usec = 0,
+    };
+    _ = std.c.setsockopt(stream.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &tv, @sizeOf(std.c.timeval));
+    _ = std.c.setsockopt(stream.socket.handle, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, &tv, @sizeOf(std.c.timeval));
+}
+
 pub fn runGatewayServer(allocator: std.mem.Allocator, codex_home: []const u8, port: u16) !void {
     const io = app_runtime.io();
     const token = try ensureGatewayTokenAlloc(allocator, codex_home);
@@ -539,6 +551,12 @@ pub fn runGatewayServer(allocator: std.mem.Allocator, codex_home: []const u8, po
         if (ctx.shutdown_requested.load(.acquire)) {
             client.close(io);
             break;
+        }
+
+        if (ctx.active_workers.load(.acquire) >= max_gateway_workers) {
+            sendSimpleHttpResponse(io, client, "503 Service Unavailable", "worker-limit", null, "Gateway worker limit reached\n");
+            client.close(io);
+            continue;
         }
 
         const arg = ctx.allocConnArg(client) catch {
@@ -595,6 +613,8 @@ const ResolvedRoute = struct {
 };
 
 fn handleClientConnection(ctx: *GatewayServerCtx, client: std.Io.net.Stream) !void {
+    // Bound initial header read so idle preconnect sockets never wedge shutdown.
+    setSocketTimeoutSeconds(client, 5);
     var header_buf: [16 * 1024]u8 = undefined;
     var total_read: usize = 0;
     var header_end: ?usize = null;
@@ -613,6 +633,8 @@ fn handleClientConnection(ctx: *GatewayServerCtx, client: std.Io.net.Stream) !vo
         sendSimpleHttpResponse(ctx.io, client, "400 Bad Request", "malformed-headers", null, "Invalid HTTP proxy request\n");
         return;
     };
+    // Clear socket timeout before long-lived streaming / WebSocket tunnel relay.
+    setSocketTimeoutSeconds(client, 0);
     const raw_headers = header_buf[0..hdr_len];
     const trailing_bytes = header_buf[hdr_len..total_read];
 
@@ -745,8 +767,11 @@ fn resolveHermeticRoute(
     var state = (try loadGatewayState(allocator, ctx.codex_home)) orelse return error.VpnRouteUnbound;
     defer state.deinit(allocator);
 
-    // If state generation advanced since our last observation, cut stale connections now.
-    const prev_gen = ctx.active_generation.swap(state.generation, .acq_rel);
+    // Monotonically advance active_generation (never regress under concurrent reloads!).
+    const prev_gen = ctx.active_generation.fetchMax(state.generation, .acq_rel);
+    if (state.generation < prev_gen) {
+        return error.VpnTunnelUnverified;
+    }
     if (state.generation > prev_gen) {
         ctx.dropStaleConnectionsForState(&state);
     }

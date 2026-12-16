@@ -109,9 +109,26 @@ pub fn isValidPublicIp(ip_text: []const u8) bool {
                 }
             }
             if (is_loopback and b[15] == 1) break :blk false;
-            // fc00::/7 unique local, fe80::/10 link-local
+            // ::ffff:0:0/96 IPv4-mapped IPv6 — validate embedded IPv4 address!
+            var is_v4_mapped = true;
+            for (b[0..10]) |byte| {
+                if (byte != 0) {
+                    is_v4_mapped = false;
+                    break;
+                }
+            }
+            if (is_v4_mapped and b[10] == 0xff and b[11] == 0xff) {
+                if (b[12] == 0 or b[12] == 10 or b[12] == 127) break :blk false;
+                if (b[12] == 169 and b[13] == 254) break :blk false;
+                if (b[12] == 172 and (b[13] >= 16 and b[13] <= 31)) break :blk false;
+                if (b[12] == 192 and b[13] == 168) break :blk false;
+                if (b[12] == 100 and (b[13] >= 64 and b[13] <= 127)) break :blk false;
+                break :blk true;
+            }
+            // fc00::/7 unique local, fe80::/10 link-local, ff00::/8 multicast
             if ((b[0] & 0xfe) == 0xfc) break :blk false;
             if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) break :blk false;
+            if (b[0] == 0xff) break :blk false;
             break :blk true;
         },
     };

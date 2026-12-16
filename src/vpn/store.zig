@@ -622,6 +622,33 @@ fn cwdLooksLikeCodexAuthRepo() bool {
     return std.mem.find(u8, data, ".codex_auth") != null;
 }
 
+pub fn isValidProfileId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    if (std.mem.find(u8, id, "..") != null) return false;
+    for (id) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '-' or c == '_' or c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isDefaultCodexHome(allocator: std.mem.Allocator, codex_home: []const u8) bool {
+    const user_home = registry.resolveUserHome(allocator) catch return false;
+    defer allocator.free(user_home);
+    const default_home = std.Io.Dir.path.join(allocator, &.{ user_home, ".codex" }) catch return false;
+    defer allocator.free(default_home);
+    if (!std.mem.eql(u8, codex_home, default_home)) return false;
+    if (registry.getNonEmptyEnvVarOwned(allocator, "CODEX_HOME") catch null) |env_home| {
+        defer allocator.free(env_home);
+        return std.mem.eql(u8, env_home, default_home);
+    }
+    return true;
+}
+
 pub fn resolveStorePathAlloc(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
@@ -643,9 +670,9 @@ pub fn resolveStorePathAlloc(
     }
 
     // Only default to repo-local `./vpn-configs.local.json` when explicitly initializing/writing
-    // a new VPN store (which immediately writes `<codex_home>/vpn-config-path`). Read-only lookups
-    // for isolated/unconfigured `codex_home` directories must NOT inherit CWD's store.
-    if (for_write and cwdLooksLikeCodexAuthRepo()) {
+    // a new VPN store for the default `~/.codex` home (never overwrite the shared repo file when
+    // `CODEX_HOME` points to a separate/isolated directory).
+    if (for_write and isDefaultCodexHome(allocator, codex_home) and cwdLooksLikeCodexAuthRepo()) {
         if (app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), ".")) |cwd_real| {
             defer allocator.free(cwd_real);
             return try std.Io.Dir.path.join(allocator, &.{ cwd_real, default_config_filename });
@@ -787,6 +814,7 @@ pub fn parseStoreJson(allocator: std.mem.Allocator, data: []const u8) !VpnStore 
                 if (item != .object) continue;
                 const obj = item.object;
                 const id_s = jsonString(obj, "id") orelse continue;
+                if (!isValidProfileId(id_s)) return error.InvalidVpnStoreJson;
                 const ip_s = jsonString(obj, "pinned_egress_ip") orelse continue;
                 const outbound_s = jsonString(obj, "outbound_json") orelse continue;
                 const server_port_i = jsonInt(obj, "server_port") orelse 0;
@@ -810,9 +838,15 @@ pub fn parseStoreJson(allocator: std.mem.Allocator, data: []const u8) !VpnStore 
                 const account_email = if (jsonString(obj, "account_email")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
                 errdefer if (account_email) |v| allocator.free(v);
                 const account_password = if (jsonString(obj, "account_password")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
-                errdefer if (account_password) |v| allocator.free(v);
+                errdefer if (account_password) |v| {
+                    std.crypto.secureZero(u8, v);
+                    allocator.free(v);
+                };
                 const totp_secret = if (jsonString(obj, "totp_secret")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
-                errdefer if (totp_secret) |v| allocator.free(v);
+                errdefer if (totp_secret) |v| {
+                    std.crypto.secureZero(u8, v);
+                    allocator.free(v);
+                };
 
                 try store.profiles.append(allocator, .{
                     .id = id,
@@ -1001,7 +1035,10 @@ pub fn saveStore(allocator: std.mem.Allocator, store_path: []const u8, store: *c
         try std.Io.Dir.cwd().createDirPath(app_runtime.io(), dir);
     }
     const encoded = try serializeStoreJsonAlloc(allocator, store);
-    defer allocator.free(encoded);
+    defer {
+        std.crypto.secureZero(u8, encoded);
+        allocator.free(encoded);
+    }
     try writePrivateAtomicFile(allocator, store_path, encoded);
 }
 

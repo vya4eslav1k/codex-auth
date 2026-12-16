@@ -434,7 +434,10 @@ fn importApiKeyAuthData(
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
     if (vpn_proxy) |vp| {
-        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+        if (vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id, false) catch null) |c_val| {
+            var c = c_val;
+            c.deinit(allocator);
+        }
     }
     const alias = explicit_alias orelse "";
     const replace_idx = findAccountIndexByAccountKey(reg, record_key);
@@ -469,7 +472,10 @@ fn importApiKeyAuthFile(
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
     if (vpn_proxy) |vp| {
-        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+        if (vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id, false) catch null) |c_val| {
+            var c = c_val;
+            c.deinit(allocator);
+        }
     }
     const alias = explicit_alias orelse "";
     const replace_idx = findAccountIndexByAccountKey(reg, record_key);
@@ -676,7 +682,10 @@ fn syncCurrentApiKeyAuthBestEffort(
     const record_key = try account_ops.apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
     defer allocator.free(record_key);
     if (vpn_proxy) |vp| {
-        vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id) catch {};
+        if (vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id, false) catch null) |c_val| {
+            var c = c_val;
+            c.deinit(allocator);
+        }
     }
     const existing_idx = findAccountIndexByAccountKey(reg, record_key);
 

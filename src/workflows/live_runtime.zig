@@ -531,16 +531,26 @@ pub fn switchLiveRuntimeApplySelection(
         try registry.saveRegistry(allocator, runtime.codex_home, &reg);
     }
 
+    const prev_active_key: ?[]u8 = if (reg.active_account_key) |ak| try allocator.dupe(u8, ak) else null;
+    defer if (prev_active_key) |k| allocator.free(k);
+
     // Hermetic VPN isolation (Phase 1): pause gateway & cut previous account's connections
-    // BEFORE updating auth.json; daemon worker finalizes Phase 2 after reload/restart.
+    // BEFORE updating auth.json.
     var route_info_opt = try vpn.manager.prepareSwitchTransition(allocator, runtime.codex_home, account_key);
     const has_vpn = route_info_opt != null;
     if (route_info_opt) |*info| info.deinit(allocator);
 
-    try registry.activateAccountByKey(allocator, runtime.codex_home, &reg, account_key);
+    registry.activateAccountByKey(allocator, runtime.codex_home, &reg, account_key) catch |err| {
+        if (has_vpn) {
+            if (prev_active_key) |prev| vpn.manager.finalizeSwitchTransition(allocator, runtime.codex_home, prev) catch {};
+        }
+        return err;
+    };
     try registry.saveRegistry(allocator, runtime.codex_home, &reg);
 
-    if (has_vpn and !(daemon.Client.controlEndpointPresent(runtime.codex_home) catch true)) {
+    // Hermetic VPN isolation (Phase 2): open gateway for `account_key` immediately after auth.json
+    // is rewritten so `codext` daemon `reload-auth` can reach `/accounts/check` over the new VPN.
+    if (has_vpn) {
         vpn.manager.finalizeSwitchTransition(allocator, runtime.codex_home, account_key) catch {};
     }
 

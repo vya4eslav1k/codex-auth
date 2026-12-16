@@ -260,12 +260,27 @@ fn activateSelection(
     };
     defer if (vpn_route) |*info| info.deinit(allocator);
 
+    const prev_active_key: ?[]u8 = if (reg.active_account_key) |ak| try allocator.dupe(u8, ak) else null;
+    defer if (prev_active_key) |k| allocator.free(k);
+
     registry.activateAccountByKey(allocator, codex_home, reg, account_key) catch |err| {
+        if (vpn_route != null) {
+            if (prev_active_key) |prev| vpn.manager.finalizeSwitchTransition(allocator, codex_home, prev) catch {};
+        }
         return if (opts.json) printJsonMutationError(err) else err;
     };
     registry.saveRegistry(allocator, codex_home, reg) catch |err| {
         return if (opts.json) printJsonMutationError(err) else err;
     };
+
+    // Hermetic VPN isolation (Phase 2): now that previous-account sockets have been severed (Phase 1)
+    // and auth.json atomically switched to `account_key`, open the Mode-2 gateway for `account_key`
+    // BEFORE `codext app-server daemon reload-auth` runs (because `account/reload` performs an HTTPS
+    // `/accounts/check` verification that requires the new account's verified VPN route).
+    // Both `gateway.zig` and `codext` strictly enforce `live_auth_identity == active_account_key`.
+    if (vpn_route != null) {
+        vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
+    }
     if (!opts.json) {
         try cli.output.printSwitchedAccount(allocator, reg, account_key);
         if (vpn_route) |*info| {
@@ -290,10 +305,6 @@ fn activateSelection(
             (if (try daemon.Client.controlEndpointPresent(codex_home)) .unknown else .not_running)
         else
             .unknown;
-        // Only open the gateway for the new account if no unconfirmed daemon may hold old creds.
-        if (vpn_route != null and outcome == .not_running) {
-            vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
-        }
         cli.output.printCodexDaemonDiagnostic(outcome) catch {};
         if (!opts.json) return;
         var result = results.buildSwitchResult(allocator, reg, account_key, outcome) catch |build_err| return printJsonWorkflowError(build_err);
@@ -306,16 +317,6 @@ fn activateSelection(
         try client.reload()
     else
         try client.ensure(daemon.restart_timeout_ms);
-    // Hermetic VPN isolation (Phase 2): open gateway for the new account AFTER daemon reload/restart
-    // (or when no daemon is running), keeping the gateway paused if reload/restart failed.
-    if (vpn_route != null) {
-        switch (outcome) {
-            .not_running, .reloaded, .restarted, .unsupported => {
-                vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
-            },
-            else => {},
-        }
-    }
     // Best-effort stderr: a closed stderr must not skip JSON emission or
     // replace the restart exit contract with a write error.
     cli.output.printCodexDaemonDiagnostic(outcome) catch {};
