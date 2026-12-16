@@ -566,6 +566,33 @@ fn shellQuoteSingleAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 
     return try out.toOwnedSlice(allocator);
 }
 
+fn appendAutoCloseScriptTrailer(allocator: std.mem.Allocator, script: *std.ArrayList(u8)) !void {
+    try script.appendSlice(allocator, "echo \"\"\n");
+    try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
+    try script.appendSlice(allocator, "  echo \"Login finished successfully. Closing window...\"\n");
+    try script.appendSlice(allocator, "  if [ -n \"$my_tty\" ] && [ \"${TERM_PROGRAM:-}\" = \"Apple_Terminal\" ]; then\n");
+    try script.appendSlice(allocator, "    (sleep 0.5; /usr/bin/osascript \\\n");
+    try script.appendSlice(allocator, "      -e 'on run argv' \\\n");
+    try script.appendSlice(allocator, "      -e 'set targetTty to item 1 of argv' \\\n");
+    try script.appendSlice(allocator, "      -e 'tell application \"Terminal\"' \\\n");
+    try script.appendSlice(allocator, "      -e '  repeat with w in windows' \\\n");
+    try script.appendSlice(allocator, "      -e '    repeat with t in tabs of w' \\\n");
+    try script.appendSlice(allocator, "      -e '      if (tty of t as text) is targetTty then' \\\n");
+    try script.appendSlice(allocator, "      -e '        close w saving no' \\\n");
+    try script.appendSlice(allocator, "      -e '        return' \\\n");
+    try script.appendSlice(allocator, "      -e '      end if' \\\n");
+    try script.appendSlice(allocator, "      -e '    end repeat' \\\n");
+    try script.appendSlice(allocator, "      -e '  end repeat' \\\n");
+    try script.appendSlice(allocator, "      -e 'end tell' \\\n");
+    try script.appendSlice(allocator, "      -e 'end run' \"$my_tty\" >/dev/null 2>&1) &\n");
+    try script.appendSlice(allocator, "  fi\n");
+    try script.appendSlice(allocator, "  exit 0\n");
+    try script.appendSlice(allocator, "else\n");
+    try script.appendSlice(allocator, "  echo \"Login exited with code $code. Press Enter to close...\"\n");
+    try script.appendSlice(allocator, "  read _\n");
+    try script.appendSlice(allocator, "fi\n");
+}
+
 /// Launch a dedicated Terminal window on macOS for one profile's login flow.
 /// Uses a private 0700 `.command` launcher script so NO passwords/secrets ever appear in `argv`,
 /// and avoids macOS TCC AppleEvents prompts.
@@ -604,6 +631,7 @@ pub fn launchLoginTerminalForProfile(
     var script = std.ArrayList(u8).empty;
     defer script.deinit(allocator);
     try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.appendSlice(allocator, "my_tty=\"$(tty 2>/dev/null || true)\"\n");
     try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
     if (q_cfg) |cfg_val| {
         try script.print(allocator, "export {s}={s}\n", .{ vpn.store.config_path_env, cfg_val });
@@ -615,13 +643,7 @@ pub fn launchLoginTerminalForProfile(
         try script.print(allocator, "{s} login --vpn {s}\n", .{ q_exe, q_pid });
     }
     try script.appendSlice(allocator, "code=$?\n");
-    try script.appendSlice(allocator, "echo \"\"\n");
-    try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
-    try script.appendSlice(allocator, "  echo \"Login finished successfully. You can close this window.\"\n");
-    try script.appendSlice(allocator, "else\n");
-    try script.appendSlice(allocator, "  echo \"Login exited with code $code. Press Enter to close...\"\n");
-    try script.appendSlice(allocator, "  read _\n");
-    try script.appendSlice(allocator, "fi\n");
+    try appendAutoCloseScriptTrailer(allocator, &script);
 
     try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
     const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
@@ -693,6 +715,7 @@ pub fn launchLoginTerminalAdHoc(
     var script = std.ArrayList(u8).empty;
     defer script.deinit(allocator);
     try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.appendSlice(allocator, "my_tty=\"$(tty 2>/dev/null || true)\"\n");
     try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
     if (q_cfg) |cfg_val| {
         try script.print(allocator, "export {s}={s}\n", .{ vpn.store.config_path_env, cfg_val });
@@ -715,13 +738,7 @@ pub fn launchLoginTerminalAdHoc(
     try script.appendSlice(allocator, "\n");
     try script.appendSlice(allocator, "code=$?\n");
     try script.appendSlice(allocator, "rm -f \"$0\" \"${CODEX_AUTH_LOGIN_CREDS_FILE:-}\"\n");
-    try script.appendSlice(allocator, "echo \"\"\n");
-    try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
-    try script.appendSlice(allocator, "  echo \"Login finished successfully. You can close this window.\"\n");
-    try script.appendSlice(allocator, "else\n");
-    try script.appendSlice(allocator, "  echo \"Login exited with code $code. Press Enter to close...\"\n");
-    try script.appendSlice(allocator, "  read _\n");
-    try script.appendSlice(allocator, "fi\n");
+    try appendAutoCloseScriptTrailer(allocator, &script);
 
     try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
     const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
