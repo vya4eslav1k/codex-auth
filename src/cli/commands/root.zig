@@ -77,6 +77,15 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
     switch (cmd.*) {
         .login => |opts| {
             if (opts.vpn_profile_id) |pid| allocator.free(pid);
+            if (opts.email) |e| allocator.free(e);
+            if (opts.password) |p| {
+                @memset(p, 0);
+                allocator.free(p);
+            }
+            if (opts.totp_secret) |s| {
+                @memset(s, 0);
+                allocator.free(s);
+            }
         },
         .import_auth => |opts| common.freeImportOptions(allocator, opts.auth_path, opts.alias),
         .export_auth => |opts| {
@@ -117,6 +126,20 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
             .check => |c| if (c.selector) |s| allocator.free(s),
             .failover => |f| if (f.selector) |s| allocator.free(s),
             .env => |e| if (e.selector) |s| allocator.free(s),
+            .accounts => |a| switch (a) {
+                .add => |add_opts| {
+                    allocator.free(add_opts.email);
+                    @memset(add_opts.password, 0);
+                    allocator.free(add_opts.password);
+                    @memset(add_opts.totp_secret, 0);
+                    allocator.free(add_opts.totp_secret);
+                    if (add_opts.profile_id) |p| allocator.free(p);
+                },
+                .import_batch => |imp| allocator.free(imp.path),
+                .login => |l| if (l.selector) |s| allocator.free(s),
+                .list => {},
+            },
+            .totp => |t| allocator.free(t.target),
             else => {},
         },
         .exec => |opts| {

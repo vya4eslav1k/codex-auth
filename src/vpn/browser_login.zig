@@ -9,6 +9,7 @@ const registry = @import("../registry/root.zig");
 const store_mod = @import("store.zig");
 const probe_mod = @import("probe.zig");
 const tunnel_mod = @import("tunnel.zig");
+const totp_mod = @import("totp.zig");
 
 pub const openai_client_id = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const openai_authorize_url = "https://auth.openai.com/oauth/authorize";
@@ -17,7 +18,17 @@ pub const openai_device_url = "https://auth.openai.com/codex/device";
 pub const default_callback_port: u16 = 1455;
 pub const browser_bin_env = "CODEX_AUTH_BROWSER_BIN";
 pub const token_url_env = "CODEX_AUTH_OAUTH_TOKEN_URL";
-pub const oauth_callback_timeout_secs: i64 = 5 * 60;
+pub const oauth_callback_timeout_secs: i64 = 10 * 60;
+const oauth_state_file_prefix = "oauth-state-";
+const oauth_state_file_suffix = ".port";
+const oauth_broker_idle_shutdown_secs: i64 = 15;
+
+pub const LoginDisplayHints = struct {
+    profile_id: ?[]const u8 = null,
+    email: ?[]const u8 = null,
+    password: ?[]const u8 = null,
+    totp_secret: ?[]const u8 = null,
+};
 
 pub const BrowserKind = enum {
     chromium,
@@ -259,22 +270,165 @@ fn shutdownBrowserGracefully(io: std.Io, child: *std.process.Child) void {
     child.kill(io);
 }
 
-/// Run an isolated OAuth 2.0 PKCE login using a brand-new cache-free browser window
-/// (and optional session VPN proxy). Writes standard `auth.json` to `login_codex_home`.
-pub fn runCleanBrowserOAuthLogin(
-    allocator: std.mem.Allocator,
-    codex_home: []const u8,
-    login_codex_home: []const u8,
-    proxy_port: ?u16,
-    pinned_ip: ?[]const u8,
-) !void {
-    const io = app_runtime.io();
-    const pkce = try generatePkcePairAlloc(allocator);
-    defer allocator.free(pkce.verifier);
-    defer allocator.free(pkce.challenge);
-    defer allocator.free(pkce.state);
+// ---------------------------------------------------------------------------
+// Live Auto-Refreshing 2FA TOTP Ticker (prints a new code every time it expires)
+// ---------------------------------------------------------------------------
 
-    const listen_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(default_callback_port) };
+const TotpTickerCtx = struct {
+    io: std.Io,
+    config: totp_mod.TotpConfig,
+    done: *std.atomic.Value(bool),
+};
+
+fn totpTickerThread(ctx: *TotpTickerCtx) void {
+    var stderr_io: io_util.Stderr = undefined;
+    stderr_io.init();
+    const out = stderr_io.out();
+
+    var last_counter: ?u64 = null;
+    while (!ctx.done.load(.acquire)) {
+        const now_sec = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+        const code = totp_mod.generateCodeAt(&ctx.config, now_sec);
+        if (last_counter == null) {
+            out.print("[2FA] Code: {s}  (valid for {d}s)\n", .{ code.slice(), code.remaining_secs }) catch {};
+            out.flush() catch {};
+            last_counter = code.counter;
+        } else if (code.counter != last_counter.?) {
+            out.print("[2FA] Previous code expired -> New code: {s}  (valid for {d}s)\n", .{ code.slice(), code.remaining_secs }) catch {};
+            out.flush() catch {};
+            last_counter = code.counter;
+        }
+        std.Io.sleep(ctx.io, .fromMilliseconds(250), .awake) catch return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Window OAuth Callback Broker (routes 127.0.0.1:1455 callbacks by `state`)
+// ---------------------------------------------------------------------------
+
+fn isSafeOAuthState(state: []const u8) bool {
+    if (state.len < 8 or state.len > 128) return false;
+    for (state) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+pub fn oauthStatePortFilePathAlloc(allocator: std.mem.Allocator, codex_home: []const u8, state: []const u8) ![]u8 {
+    if (!isSafeOAuthState(state)) return error.OAuthStateMismatch;
+    const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
+    defer allocator.free(runtime_dir);
+    const filename = try allocator.print("{s}{s}{s}", .{ oauth_state_file_prefix, state, oauth_state_file_suffix });
+    defer allocator.free(filename);
+    return std.Io.Dir.path.join(allocator, &.{ runtime_dir, filename });
+}
+
+fn pingOAuthBroker(io: std.Io, port: u16) bool {
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    defer stream.close(io);
+
+    var wbuf: [256]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    writer.interface.print(
+        "GET /_codex_auth_oauth_broker/ping HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n",
+        .{port},
+    ) catch return false;
+    writer.interface.flush() catch return false;
+
+    var rbuf: [256]u8 = undefined;
+    var slices: [1][]u8 = .{&rbuf};
+    const n = stream.read(io, &slices) catch return false;
+    return n > 0 and std.mem.find(u8, rbuf[0..n], "codex-auth-oauth-broker") != null;
+}
+
+fn ensureOAuthBrokerRunning(allocator: std.mem.Allocator, codex_home: []const u8, port: u16) !void {
+    const io = app_runtime.io();
+    if (pingOAuthBroker(io, port)) return;
+    if (probe_mod.isLoopbackPortOpen(port)) return error.OAuthCallbackPortInUse;
+
+    const self_exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(self_exe);
+    const port_str = try allocator.print("{d}", .{port});
+    defer allocator.free(port_str);
+
+    var env_map = try app_runtime.getEnvMap(allocator);
+    defer env_map.deinit();
+    try env_map.put("CODEX_HOME", codex_home);
+
+    _ = try std.process.spawn(io, .{
+        .argv = &.{ self_exe, "vpn", "oauth-broker", "--port", port_str },
+        .environ_map = &env_map,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = if (comptime builtin.target.os.tag == .windows) null else 0,
+        .create_no_window = true,
+    });
+
+    const deadline_ms = std.Io.Timestamp.now(io, .real).toMilliseconds() + 3000;
+    while (std.Io.Timestamp.now(io, .real).toMilliseconds() < deadline_ms) {
+        if (pingOAuthBroker(io, port)) return;
+        std.Io.sleep(io, .fromMilliseconds(50), .awake) catch break;
+    }
+    return error.OAuthCallbackPortInUse;
+}
+
+fn hasActiveOAuthStateFiles(allocator: std.mem.Allocator, codex_home: []const u8) bool {
+    const io = app_runtime.io();
+    const runtime_dir = store_mod.runtimeDirAlloc(allocator, codex_home) catch return false;
+    defer allocator.free(runtime_dir);
+
+    var dir = std.Io.Dir.cwd().openDir(io, runtime_dir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (std.mem.startsWith(u8, entry.name, oauth_state_file_prefix) and
+            std.mem.endsWith(u8, entry.name, oauth_state_file_suffix))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+const BrokerWatchdogCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    codex_home: []const u8,
+    port: u16,
+    stop: *std.atomic.Value(bool),
+    idle_shutdown: bool,
+};
+
+fn brokerIdleWatchdogThread(ctx: BrokerWatchdogCtx) void {
+    if (!ctx.idle_shutdown) return;
+    var empty_since_ms: ?i64 = null;
+    while (!ctx.stop.load(.acquire)) {
+        std.Io.sleep(ctx.io, .fromMilliseconds(500), .awake) catch return;
+        if (ctx.stop.load(.acquire)) return;
+        if (hasActiveOAuthStateFiles(ctx.allocator, ctx.codex_home)) {
+            empty_since_ms = null;
+        } else {
+            const now_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
+            if (empty_since_ms == null) {
+                empty_since_ms = now_ms;
+            } else if (now_ms - empty_since_ms.? >= oauth_broker_idle_shutdown_secs * 1000) {
+                ctx.stop.store(true, .release);
+                const wake_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(ctx.port) };
+                if (wake_addr.connect(ctx.io, .{ .mode = .stream })) |s| s.close(ctx.io) else |_| {}
+                return;
+            }
+        }
+    }
+}
+
+/// Run the lightweight local OAuth callback state router on `127.0.0.1:<port>` (typically 1455).
+/// Dispatches concurrent browser logins to their own ephemeral local callback listeners by `state`,
+/// and exits automatically once no active login sessions remain.
+pub fn runOAuthBrokerServer(allocator: std.mem.Allocator, codex_home: []const u8, port: u16, auto_idle_exit: bool) !void {
+    const io = app_runtime.io();
+    const listen_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = listen_addr.listen(io, .{ .reuse_address = true }) catch |err| switch (err) {
         error.AddressInUse => return error.OAuthCallbackPortInUse,
         else => return err,
@@ -282,22 +436,190 @@ pub fn runCleanBrowserOAuthLogin(
     defer server.deinit(io);
     const actual_port = server.socket.address.getPort();
 
-    const redirect_uri = try allocator.print("http://localhost:{d}/auth/callback", .{actual_port});
+    var stop = std.atomic.Value(bool).init(false);
+    const watchdog = std.Thread.spawn(.{}, brokerIdleWatchdogThread, .{BrokerWatchdogCtx{
+        .allocator = allocator,
+        .io = io,
+        .codex_home = codex_home,
+        .port = actual_port,
+        .stop = &stop,
+        .idle_shutdown = auto_idle_exit,
+    }}) catch null;
+    defer {
+        stop.store(true, .release);
+        if (watchdog) |t| t.join();
+    }
+
+    while (!stop.load(.acquire)) {
+        const stream = server.accept(io) catch |err| {
+            if (stop.load(.acquire)) break;
+            if (err == error.SocketNotListening or err == error.Canceled) break;
+            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+            continue;
+        };
+        defer stream.close(io);
+        if (stop.load(.acquire)) break;
+
+        handleOAuthBrokerClient(allocator, io, codex_home, stream, &stop);
+    }
+}
+
+fn handleOAuthBrokerClient(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    codex_home: []const u8,
+    stream: std.Io.net.Stream,
+    stop: *std.atomic.Value(bool),
+) void {
+    var buf: [16 * 1024]u8 = undefined;
+    var total_read: usize = 0;
+    var found_end = false;
+    while (total_read < buf.len) {
+        var slices: [1][]u8 = .{buf[total_read..]};
+        const n = stream.read(io, &slices) catch return;
+        if (n == 0) break;
+        total_read += n;
+        if (std.mem.find(u8, buf[0..total_read], "\r\n\r\n") != null) {
+            found_end = true;
+            break;
+        }
+    }
+    if (total_read == 0 or !found_end) return;
+
+    const req = buf[0..total_read];
+    const line_end = std.mem.find(u8, req, "\r\n") orelse return;
+    const first_line = req[0..line_end];
+
+    if (std.mem.startsWith(u8, first_line, "GET /_codex_auth_oauth_broker/ping")) {
+        sendPlainText(io, stream, "200 OK", "codex-auth-oauth-broker\n");
+        return;
+    }
+    if (std.mem.startsWith(u8, first_line, "POST /_codex_auth_oauth_broker/shutdown")) {
+        stop.store(true, .release);
+        sendPlainText(io, stream, "200 OK", "OK\n");
+        return;
+    }
+
+    var parts = std.mem.splitScalar(u8, first_line, ' ');
+    const method = parts.next() orelse return;
+    const target = parts.next() orelse return;
+    if (!std.mem.eql(u8, method, "GET") or !std.mem.startsWith(u8, target, "/auth/callback?")) {
+        sendHtml(io, stream, "404 Not Found", "<html><body>Not found</body></html>");
+        return;
+    }
+
+    const query = target["/auth/callback?".len..];
+    const state_enc = extractQueryParam(query, "state") orelse {
+        sendHtml(io, stream, "400 Bad Request", "<html><body>Missing OAuth state.</body></html>");
+        return;
+    };
+    const state_dec = percentDecodeAlloc(allocator, state_enc) catch {
+        sendHtml(io, stream, "400 Bad Request", "<html><body>Invalid OAuth state.</body></html>");
+        return;
+    };
+    defer allocator.free(state_dec);
+
+    const state_path = oauthStatePortFilePathAlloc(allocator, codex_home, state_dec) catch {
+        sendHtml(io, stream, "400 Bad Request", "<html><body>Invalid OAuth state.</body></html>");
+        return;
+    };
+    defer allocator.free(state_path);
+
+    var file = std.Io.Dir.cwd().openFile(io, state_path, .{}) catch {
+        sendHtml(io, stream, "404 Not Found", "<html><body>No active codex-auth login window matches this state.</body></html>");
+        return;
+    };
+    defer file.close(io);
+    const port_raw = registry.readFileAlloc(file, allocator, 64) catch return;
+    defer allocator.free(port_raw);
+    const target_port = std.fmt.parseInt(u16, std.mem.trim(u8, port_raw, &std.ascii.whitespace), 10) catch {
+        sendHtml(io, stream, "502 Bad Gateway", "<html><body>Invalid login callback port.</body></html>");
+        return;
+    };
+
+    const dst_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(target_port) };
+    const dst = dst_addr.connect(io, .{ .mode = .stream }) catch {
+        sendHtml(io, stream, "502 Bad Gateway", "<html><body>Login terminal window is no longer listening.</body></html>");
+        return;
+    };
+    defer dst.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var dst_writer = dst.writer(io, &wbuf);
+    dst_writer.interface.writeAll(req) catch return;
+    dst_writer.interface.flush() catch return;
+
+    var resp_buf: [8192]u8 = undefined;
+    var cli_wbuf: [4096]u8 = undefined;
+    var cli_writer = stream.writer(io, &cli_wbuf);
+    while (true) {
+        var r_slices: [1][]u8 = .{&resp_buf};
+        const rn = dst.read(io, &r_slices) catch break;
+        if (rn == 0) break;
+        cli_writer.interface.writeAll(resp_buf[0..rn]) catch break;
+        cli_writer.interface.flush() catch break;
+    }
+}
+
+fn sendPlainText(io: std.Io, stream: std.Io.net.Stream, status: []const u8, body: []const u8) void {
+    var wbuf: [512]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    writer.interface.print(
+        "HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ status, body.len, body },
+    ) catch return;
+    writer.interface.flush() catch {};
+}
+
+/// Run an isolated OAuth 2.0 PKCE login using a brand-new cache-free browser window
+/// (and optional session VPN proxy + live auto-refreshing 2FA TOTP display).
+/// Supports multiple concurrent login terminals via the local port-1455 OAuth state broker.
+pub fn runCleanBrowserOAuthLogin(
+    allocator: std.mem.Allocator,
+    codex_home: []const u8,
+    login_codex_home: []const u8,
+    proxy_port: ?u16,
+    pinned_ip: ?[]const u8,
+    hints: LoginDisplayHints,
+) !void {
+    const io = app_runtime.io();
+    const pkce = try generatePkcePairAlloc(allocator);
+    defer allocator.free(pkce.verifier);
+    defer allocator.free(pkce.challenge);
+    defer allocator.free(pkce.state);
+
+    const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
+    defer allocator.free(runtime_dir);
+    try registry.ensurePrivateDir(runtime_dir);
+
+    // Bind a dedicated ephemeral local callback port for THIS login window and register it
+    // with the local OAuth callback broker on 127.0.0.1:1455 so N terminals can log in in parallel!
+    const local_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var server = try local_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const local_port = server.socket.address.getPort();
+
+    const state_port_path = try oauthStatePortFilePathAlloc(allocator, codex_home, pkce.state);
+    defer allocator.free(state_port_path);
+    const local_port_str = try allocator.print("{d}\n", .{local_port});
+    defer allocator.free(local_port_str);
+    try store_mod.writePrivateAtomicFile(allocator, state_port_path, local_port_str);
+    defer std.Io.Dir.cwd().deleteFile(io, state_port_path) catch {};
+
+    try ensureOAuthBrokerRunning(allocator, codex_home, default_callback_port);
+
+    const redirect_uri = try allocator.print("http://localhost:{d}/auth/callback", .{default_callback_port});
     defer allocator.free(redirect_uri);
 
     const auth_url = try allocator.print(
         "{s}?response_type=code&client_id={s}&redirect_uri=http%3A%2F%2Flocalhost%3A{d}%2Fauth%2Fcallback" ++
             "&code_challenge={s}&code_challenge_method=S256&state={s}" ++
             "&scope=openid+profile+email+offline_access&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs",
-        .{ openai_authorize_url, openai_client_id, actual_port, pkce.challenge, pkce.state },
+        .{ openai_authorize_url, openai_client_id, default_callback_port, pkce.challenge, pkce.state },
     );
     defer allocator.free(auth_url);
 
     // Ephemeral clean browser profile directory (always deleted after login).
-    const runtime_dir = try store_mod.runtimeDirAlloc(allocator, codex_home);
-    defer allocator.free(runtime_dir);
-    try registry.ensurePrivateDir(runtime_dir);
-
     const browser_dir_name = try generateUniqueDirNameAlloc(allocator, "browser-clean");
     defer allocator.free(browser_dir_name);
     const ephemeral_profile_dir = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, browser_dir_name });
@@ -309,9 +631,25 @@ pub fn runCleanBrowserOAuthLogin(
     stderr_io.init();
     const err_out = stderr_io.out();
 
-    if (pinned_ip) |ip| {
-        try err_out.print("Isolated login VPN active (pinned egress IP: {s}, local proxy: 127.0.0.1:{?d}).\n", .{ ip, proxy_port });
+    try err_out.writeAll("============================================================\n");
+    if (hints.email) |e| try err_out.print("Account:   {s}\n", .{e});
+    if (hints.password) |p| {
+        if (p.len > 0) try err_out.print("Password:  {s}\n", .{p});
     }
+    if (pinned_ip) |ip| {
+        try err_out.print("VPN:       {s} (pinned IP: {s}, proxy 127.0.0.1:{?d})\n", .{
+            hints.profile_id orelse "isolated",
+            ip,
+            proxy_port,
+        });
+    }
+    if (hints.totp_secret) |sec| {
+        if (sec.len > 0) {
+            try err_out.writeAll("2FA TOTP:  live auto-refresh enabled (new 6-digit code prints on expiry)\n");
+        }
+    }
+    try err_out.writeAll("============================================================\n");
+    try err_out.flush();
 
     var browser_child: ?std.process.Child = null;
     defer {
@@ -348,7 +686,7 @@ pub fn runCleanBrowserOAuthLogin(
         }
 
         try err_out.print("Opening a new cache-free browser window for sign-in / registration...\n", .{});
-        try err_out.print("If the browser did not open, navigate to:\n{s}\n", .{auth_url});
+        try err_out.print("If the browser did not open, navigate to:\n{s}\n\n", .{auth_url});
         try err_out.flush();
 
         browser_child = std.process.spawn(io, .{
@@ -362,13 +700,37 @@ pub fn runCleanBrowserOAuthLogin(
         }) catch null;
     } else {
         try err_out.print("No supported Chromium/Firefox browser found for cache-free launch.\n", .{});
-        try err_out.print("Open this URL in a private/incognito window:\n{s}\n", .{auth_url});
+        try err_out.print("Open this URL in a private/incognito window:\n{s}\n\n", .{auth_url});
         try err_out.flush();
     }
 
-    // Wait for OAuth callback on http://localhost:1455/auth/callback (with timeout).
-    const code = try acceptOAuthCallbackCodeAlloc(allocator, io, &server, pkce.state, actual_port);
+    // Start live auto-refreshing 2FA TOTP ticker thread if this profile has a TOTP secret.
+    var totp_done = std.atomic.Value(bool).init(false);
+    var totp_ctx: ?TotpTickerCtx = null;
+    var totp_thread: ?std.Thread = null;
+    if (hints.totp_secret) |sec| {
+        if (sec.len > 0) {
+            const cfg = try totp_mod.parseSecretOrUriAlloc(allocator, sec);
+            totp_ctx = .{
+                .io = io,
+                .config = cfg,
+                .done = &totp_done,
+            };
+            totp_thread = std.Thread.spawn(.{}, totpTickerThread, .{&totp_ctx.?}) catch null;
+        }
+    }
+    defer {
+        totp_done.store(true, .release);
+        if (totp_thread) |t| t.join();
+        if (totp_ctx) |*c| c.config.deinit(allocator);
+    }
+
+    // Wait for OAuth callback forwarded from 127.0.0.1:1455 to our local_port.
+    const code = try acceptOAuthCallbackCodeAlloc(allocator, io, &server, pkce.state, local_port);
     defer allocator.free(code);
+
+    // Stop TOTP ticker immediately once OAuth callback succeeds.
+    totp_done.store(true, .release);
 
     // Exchange code for tokens STRICTLY via the session VPN proxy (if active).
     const auth_json = try exchangeOAuthCodeForAuthJsonAlloc(
@@ -576,7 +938,6 @@ fn exchangeOAuthCodeForAuthJsonAlloc(
     const form_body = try buildOAuthTokenFormBodyAlloc(allocator, code, code_verifier, redirect_uri);
     defer allocator.free(form_body);
 
-    // Strip inherited proxy env ONLY when an explicit session VPN proxy is enforced.
     var clean_env: ?std.process.Environ.Map = if (proxy_port != null)
         try probe_mod.buildCleanProxyEnvMap(allocator)
     else
@@ -612,7 +973,6 @@ fn exchangeOAuthCodeForAuthJsonAlloc(
     }
     try argv.append(allocator, token_url);
 
-    // Pass form body via stdin so OAuth authorization code and PKCE verifier never appear in argv/ps.
     const res = try http_child.runChildCaptureWithInputAndOutputLimit(
         allocator,
         argv.items,

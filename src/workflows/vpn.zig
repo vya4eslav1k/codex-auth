@@ -1,6 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const app_runtime = @import("../core/runtime.zig");
 const cli = @import("../cli/root.zig");
+const http_child = @import("../api/http_child.zig");
 const io_util = @import("../core/io_util.zig");
 const registry = @import("../registry/root.zig");
 const vpn = @import("../vpn/root.zig");
@@ -16,6 +18,9 @@ pub fn handleVpn(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli
         .gateway => |gw_opts| try handleGateway(allocator, codex_home, gw_opts),
         .env => |env_opts| try handleEnv(allocator, codex_home, env_opts.selector),
         .toggle => |enabled| try handleToggle(allocator, codex_home, enabled),
+        .accounts => |acct_opts| try handleAccounts(allocator, codex_home, acct_opts),
+        .totp => |totp_opts| try handleTotp(allocator, codex_home, totp_opts),
+        .oauth_broker => |broker_opts| try handleOAuthBroker(allocator, codex_home, broker_opts.port),
     }
 }
 
@@ -407,4 +412,347 @@ fn handleToggle(allocator: std.mem.Allocator, codex_home: []const u8, enabled: b
     const out = stdout.out();
     try out.print("VPN session isolation {s}.\n", .{if (enabled) "enabled" else "disabled"});
     try out.flush();
+}
+
+fn handleOAuthBroker(allocator: std.mem.Allocator, codex_home: []const u8, port: u16) !void {
+    try vpn.browser_login.runOAuthBrokerServer(allocator, codex_home, port, true);
+}
+
+fn handleAccounts(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsOptions) !void {
+    switch (opts) {
+        .add => |add_opts| try handleAccountsAdd(allocator, codex_home, add_opts),
+        .import_batch => |imp_opts| try handleAccountsImport(allocator, codex_home, imp_opts.path),
+        .list => try handleAccountsList(allocator, codex_home),
+        .login => |login_opts| try handleAccountsLogin(allocator, codex_home, login_opts),
+    }
+}
+
+fn handleAccountsAdd(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsAddOptions) !void {
+    var input = [_]vpn.manager.AccountCredentialInput{.{
+        .email = opts.email,
+        .password = opts.password,
+        .totp_secret = opts.totp_secret,
+    }};
+    var assigned = try vpn.manager.upsertAccountCredentialsBatch(allocator, codex_home, &input, opts.profile_id);
+    defer {
+        for (assigned.items) |*a| a.deinit(allocator);
+        assigned.deinit(allocator);
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    for (assigned.items) |*a| {
+        try out.print("{s} {s} -> {s} (pinned IP {s}) | 2FA: {s}\n", .{
+            if (a.updated_existing) "Updated" else "Saved",
+            a.email,
+            a.profile_id,
+            a.pinned_egress_ip,
+            if (opts.totp_secret.len > 0) "configured" else "none",
+        });
+    }
+    try out.flush();
+}
+
+fn handleAccountsImport(allocator: std.mem.Allocator, codex_home: []const u8, path: []const u8) !void {
+    const raw_text: []u8 = if (std.mem.eql(u8, path, "-")) blk: {
+        break :blk try registry.readFileAlloc(std.Io.File.stdin(), allocator, 8 * 1024 * 1024);
+    } else blk: {
+        var file = try std.Io.Dir.cwd().openFile(app_runtime.io(), path, .{});
+        defer file.close(app_runtime.io());
+        break :blk try registry.readFileAlloc(file, allocator, 8 * 1024 * 1024);
+    };
+    defer allocator.free(raw_text);
+
+    var inputs = try vpn.manager.parseBatchCredentialsAlloc(allocator, raw_text);
+    defer {
+        for (inputs.items) |*item| item.deinit(allocator);
+        inputs.deinit(allocator);
+    }
+    if (inputs.items.len == 0) return error.InvalidBatchCredentialsFormat;
+
+    var assigned = try vpn.manager.upsertAccountCredentialsBatch(allocator, codex_home, inputs.items, null);
+    defer {
+        for (assigned.items) |*a| a.deinit(allocator);
+        assigned.deinit(allocator);
+    }
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    try out.print("Saved {d} account profile(s) with dedicated static-IP VPN configs:\n", .{assigned.items.len});
+    for (assigned.items) |*a| {
+        try out.print("  {s} -> {s} | IP {s} | {s}{s}\n", .{
+            a.email,
+            a.profile_id,
+            a.pinned_egress_ip,
+            a.remark,
+            if (a.updated_existing) " [updated]" else "",
+        });
+    }
+    try out.writeAll("\nRun `codex-auth vpn accounts login --all` to open a dedicated login terminal + clean browser for each account.\n");
+    try out.flush();
+}
+
+fn handleAccountsList(allocator: std.mem.Allocator, codex_home: []const u8) !void {
+    const loaded_opt = try vpn.store.loadStoreForCodexHome(allocator, codex_home);
+    if (loaded_opt == null) return error.VpnNotConfigured;
+    var loaded = loaded_opt.?;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+
+    var count: usize = 0;
+    for (loaded.store.profiles.items) |*p| {
+        const email = p.account_email orelse continue;
+        count += 1;
+        const has_pass = p.account_password != null and p.account_password.?.len > 0;
+        const has_totp = p.totp_secret != null and p.totp_secret.?.len > 0;
+        var logged_in = false;
+        for (loaded.store.bindings.items) |*b| {
+            if (std.mem.eql(u8, b.profile_id, p.id)) {
+                logged_in = true;
+                break;
+            }
+        }
+        try out.print("  {s} | {s} | IP {s} | {s} | pass:{s} 2fa:{s} | session:{s}\n", .{
+            p.id,
+            email,
+            p.pinned_egress_ip,
+            p.status.label(),
+            if (has_pass) "yes" else "no",
+            if (has_totp) "yes" else "no",
+            if (logged_in) "logged-in" else "pending-login",
+        });
+    }
+    if (count == 0) {
+        try out.writeAll("No saved account credential profiles yet. Run `codex-auth vpn accounts import <file>` or `codex-auth vpn accounts add <email> <password> <totp>`.\n");
+    }
+    try out.flush();
+}
+
+fn shellQuoteSingleAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '\'');
+    for (value) |c| {
+        if (c == '\'') {
+            try out.appendSlice(allocator, "'\"'\"'");
+        } else {
+            try out.append(allocator, c);
+        }
+    }
+    try out.append(allocator, '\'');
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Launch a dedicated Terminal window on macOS for one profile's login flow.
+/// Uses a private 0700 `.command` launcher script so NO passwords/secrets ever appear in `argv`,
+/// and avoids macOS TCC AppleEvents prompts.
+fn launchLoginTerminalForProfile(
+    allocator: std.mem.Allocator,
+    codex_home: []const u8,
+    self_exe: []const u8,
+    profile_id: []const u8,
+) !void {
+    if (comptime builtin.target.os.tag != .macos) {
+        return error.MacAppPlatformRequiresMacOS;
+    }
+
+    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, codex_home);
+    defer allocator.free(runtime_dir);
+    try registry.ensurePrivateDir(runtime_dir);
+
+    const script_name = try allocator.print("login-term-{s}.command", .{profile_id});
+    defer allocator.free(script_name);
+    const script_path = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, script_name });
+    defer allocator.free(script_path);
+
+    const q_home = try shellQuoteSingleAlloc(allocator, codex_home);
+    defer allocator.free(q_home);
+    const q_exe = try shellQuoteSingleAlloc(allocator, self_exe);
+    defer allocator.free(q_exe);
+    const q_pid = try shellQuoteSingleAlloc(allocator, profile_id);
+    defer allocator.free(q_pid);
+
+    const env_cfg = try registry.getNonEmptyEnvVarOwned(allocator, vpn.store.config_path_env);
+    defer if (env_cfg) |v| allocator.free(v);
+    const q_cfg = if (env_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
+    defer if (q_cfg) |v| allocator.free(v);
+
+    var script = std.ArrayList(u8).empty;
+    defer script.deinit(allocator);
+    try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
+    if (q_cfg) |cfg_val| {
+        try script.print(allocator, "export {s}={s}\n", .{ vpn.store.config_path_env, cfg_val });
+    }
+    try script.print(allocator, "printf '\\033]0;codex-auth login (%s)\\007' {s}\n", .{q_pid});
+    try script.print(allocator, "{s} login --vpn {s} --no-activate\n", .{ q_exe, q_pid });
+    try script.appendSlice(allocator, "code=$?\n");
+    try script.appendSlice(allocator, "echo \"\"\n");
+    try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
+    try script.appendSlice(allocator, "  echo \"Login finished successfully. You can close this window.\"\n");
+    try script.appendSlice(allocator, "else\n");
+    try script.appendSlice(allocator, "  echo \"Login exited with code $code. Press Enter to close...\"\n");
+    try script.appendSlice(allocator, "  read _\n");
+    try script.appendSlice(allocator, "fi\n");
+
+    try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
+    const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
+    defer allocator.free(chmod_z);
+    @memcpy(chmod_z, script_path);
+    _ = std.c.chmod(chmod_z.ptr, 0o700);
+
+    const terminal_app = (try registry.getNonEmptyEnvVarOwned(allocator, "CODEX_AUTH_TERMINAL_APP")) orelse
+        try allocator.dupe(u8, "Terminal");
+    defer allocator.free(terminal_app);
+
+    var child = try std.process.spawn(app_runtime.io(), .{
+        .argv = &.{ "/usr/bin/open", "-a", terminal_app, script_path },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    _ = try child.wait(app_runtime.io());
+}
+
+fn handleAccountsLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsLoginOptions) !void {
+    var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+
+    const TargetItem = struct {
+        profile_id: []u8,
+        email: []u8,
+        pinned_ip: []u8,
+    };
+    var targets: std.ArrayList(TargetItem) = .empty;
+    defer {
+        for (targets.items) |t| {
+            allocator.free(t.profile_id);
+            allocator.free(t.email);
+            allocator.free(t.pinned_ip);
+        }
+        targets.deinit(allocator);
+    }
+
+    for (loaded.store.profiles.items) |*p| {
+        const email = p.account_email orelse continue;
+        if (opts.selector) |sel| {
+            if (!std.ascii.eqlIgnoreCase(email, sel) and !std.mem.eql(u8, p.id, sel)) continue;
+        }
+        try targets.append(allocator, .{
+            .profile_id = try allocator.dupe(u8, p.id),
+            .email = try allocator.dupe(u8, email),
+            .pinned_ip = try allocator.dupe(u8, p.pinned_egress_ip),
+        });
+    }
+
+    if (targets.items.len == 0) return error.NoConfiguredAccountProfiles;
+
+    const self_exe = try std.process.executablePathAlloc(app_runtime.io(), allocator);
+    defer allocator.free(self_exe);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+    try out.print("Launching {d} isolated login terminal window(s)...\n", .{targets.items.len});
+    for (targets.items) |t| {
+        try launchLoginTerminalForProfile(allocator, codex_home, self_exe, t.profile_id);
+        try out.print("  Opened terminal: {s} -> {s} (pinned IP {s})\n", .{ t.email, t.profile_id, t.pinned_ip });
+        // Slight stagger so Terminal.app creates cleanly separated windows.
+        std.Io.sleep(app_runtime.io(), .fromMilliseconds(250), .awake) catch {};
+    }
+    try out.flush();
+}
+
+fn copyToClipboardBestEffort(allocator: std.mem.Allocator, text: []const u8) bool {
+    if (comptime builtin.target.os.tag != .macos) return false;
+    const res = http_child.runChildCaptureWithInputAndOutputLimit(
+        allocator,
+        &.{"/usr/bin/pbcopy"},
+        text,
+        2000,
+        null,
+        1024,
+    ) catch return false;
+    defer res.deinit(allocator);
+    return switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn resolveTotpSecretForTargetAlloc(allocator: std.mem.Allocator, codex_home: []const u8, target: []const u8) ![]u8 {
+    // 1. Check saved profiles in vpn-configs.local.json by email or profile ID.
+    if (vpn.store.loadStoreForCodexHome(allocator, codex_home) catch null) |loaded_val| {
+        var loaded = loaded_val;
+        defer allocator.free(loaded.path);
+        defer loaded.store.deinit(allocator);
+        if (loaded.store.findProfileByIdConst(target) orelse loaded.store.findProfileByEmailConst(target)) |prof| {
+            if (prof.totp_secret) |sec| {
+                if (sec.len > 0) return try allocator.dupe(u8, sec);
+            }
+            return error.InvalidTotpSecret;
+        }
+    }
+    // 2. Otherwise treat `target` directly as a Base32 secret or `otpauth://` URI.
+    return try allocator.dupe(u8, target);
+}
+
+fn handleTotp(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnTotpOptions) !void {
+    const secret = try resolveTotpSecretForTargetAlloc(allocator, codex_home, opts.target);
+    defer {
+        @memset(secret, 0);
+        allocator.free(secret);
+    }
+
+    var cfg = try vpn.totp.parseSecretOrUriAlloc(allocator, secret);
+    defer cfg.deinit(allocator);
+
+    var stdout: io_util.Stdout = undefined;
+    stdout.init();
+    const out = stdout.out();
+
+    if (!opts.watch) {
+        const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+        const code = vpn.totp.generateCodeAt(&cfg, now_sec);
+        const copied = if (opts.copy) copyToClipboardBestEffort(allocator, code.slice()) else false;
+        if (copied) {
+            try out.print("{s} (valid for {d}s, copied to clipboard)\n", .{ code.slice(), code.remaining_secs });
+        } else {
+            try out.print("{s} (valid for {d}s)\n", .{ code.slice(), code.remaining_secs });
+        }
+        try out.flush();
+        return;
+    }
+
+    var last_counter: ?u64 = null;
+    while (true) {
+        const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
+        const code = vpn.totp.generateCodeAt(&cfg, now_sec);
+        if (last_counter == null or code.counter != last_counter.?) {
+            const copied = if (opts.copy) copyToClipboardBestEffort(allocator, code.slice()) else false;
+            if (last_counter == null) {
+                try out.print("[2FA] Code: {s}  (valid for {d}s{s})\n", .{
+                    code.slice(),
+                    code.remaining_secs,
+                    if (copied) ", copied" else "",
+                });
+            } else {
+                try out.print("[2FA] Previous code expired -> New code: {s}  (valid for {d}s{s})\n", .{
+                    code.slice(),
+                    code.remaining_secs,
+                    if (copied) ", copied" else "",
+                });
+            }
+            try out.flush();
+            last_counter = code.counter;
+        }
+        std.Io.sleep(app_runtime.io(), .fromMilliseconds(250), .awake) catch break;
+    }
 }

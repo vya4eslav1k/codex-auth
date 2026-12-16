@@ -19,7 +19,8 @@ Per-session hermetic VPN isolation binds each Codex account exclusively to a ver
   - `codex-auth switch` verifies and activates the target account's tunnel and tells the Hermetic Session Gateway to terminate open connections from the previous account **before** updating `auth.json`.
   - The Hermetic Session Gateway verifies that live `<CODEX_HOME>/auth.json` matches the active bound route (`403 Forbidden` on mismatch, `503 Service Unavailable` on unverified/unreachable tunnel).
 - **Automatic failover**: `codex-auth vpn failover` (and automatic failover on unresponsive/IP-drifted configs when `auto_failover` is enabled) swaps a dead config for a fresh verified static-IP config from the reserve pool and updates the gateway atomically.
-- **Cache-free login browser**: `codex-auth login` opens a fresh incognito browser window with an ephemeral `--user-data-dir` and disabled disk cache, routed strictly through the newly allocated session VPN proxy (`--proxy-bypass-list=<-loopback>`).
+- **Cache-free login browser**: `codex-auth login` opens a fresh incognito browser window with an ephemeral `--user-data-dir` and disabled disk cache, routed strictly through the newly allocated session VPN proxy (`--proxy-bypass-list=localhost;127.0.0.1;[::1]`).
+- **Unified per-profile credentials & live 2FA TOTP**: Each VPN profile in `vpn-configs.local.json` can store `account_email`, `account_password`, and `totp_secret` (Base32 or `otpauth://totp/...`), migrated automatically on failover. During login (including multi-window batch logins routed over `127.0.0.1:1455` by OAuth `state`), each terminal displays the account credentials and automatically prints a new 6-digit 2FA code whenever the previous 30-second code expires.
 
 ## Commands
 
@@ -30,5 +31,10 @@ Per-session hermetic VPN isolation binds each Codex account exclusively to a ver
 - `codex-auth vpn failover [<account-selector>|--all] [--force]`
 - `codex-auth vpn gateway [--port <port>] [--daemon|--stop|--status]`
 - `codex-auth vpn env [--account <account-selector>]`
+- `codex-auth vpn accounts add <email> <password> [<totp-secret>] [--profile <id>]`
+- `codex-auth vpn accounts import <file|->`
+- `codex-auth vpn accounts list`
+- `codex-auth vpn accounts login [<email|profile-id>|--all]`
+- `codex-auth vpn totp <email|profile-id|secret> [--watch] [--copy]`
 - `codex-auth vpn enable | disable`
 - `codex-auth exec [--account <account-selector>] -- <command> [args...]`

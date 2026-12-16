@@ -589,3 +589,229 @@ test "loadStoreForCodexHome fails closed without double-free when explicit point
     try std.testing.expectError(error.VpnConfigMissing, vpn.store.loadStoreForCodexHome(allocator, home_path));
     try std.testing.expect(vpn.manager.isIsolationEnabled(allocator, home_path));
 }
+
+test "RFC 6238 TOTP generator matches official test vectors and parses Base32 and otpauth URIs" {
+    const allocator = std.testing.allocator;
+    // RFC 6238 ASCII secret "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    var cfg_sha1 = try vpn.totp.parseSecretOrUriAlloc(
+        allocator,
+        "otpauth://totp/OpenAI:alice@example.com?secret=gezd gnbv-gy3t qojq gezd gnbv gy3t qojq&digits=8&period=30&algorithm=SHA1",
+    );
+    defer cfg_sha1.deinit(allocator);
+    const c_59 = vpn.totp.generateCodeAt(&cfg_sha1, 59);
+    try std.testing.expectEqualStrings("94287082", c_59.slice());
+    try std.testing.expectEqual(@as(u32, 1), c_59.remaining_secs);
+    const c_60 = vpn.totp.generateCodeAt(&cfg_sha1, 60);
+    try std.testing.expectEqual(c_59.counter + 1, c_60.counter);
+    try std.testing.expectEqual(@as(u32, 30), c_60.remaining_secs);
+
+    // Default 6-digit raw Base32 matches last 6 digits of RFC 6238 vector at T=59 ("287082").
+    var cfg_6 = try vpn.totp.parseSecretOrUriAlloc(allocator, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    defer cfg_6.deinit(allocator);
+    const c6 = vpn.totp.generateCodeAt(&cfg_6, 59);
+    try std.testing.expectEqualStrings("287082", c6.slice());
+
+    // Invalid Base32 rejected cleanly.
+    try std.testing.expectError(error.InvalidTotpSecret, vpn.totp.parseSecretOrUriAlloc(allocator, "INVALID!@#189"));
+}
+
+test "Batch credentials parser handles delimited lines, otpauth URIs, CSV headers, and JSON arrays" {
+    const allocator = std.testing.allocator;
+    const text_batch =
+        \\# comment line
+        \\email,password,totp_secret
+        \\alice@example.com:Pass123!:GEZDGNBVGY3TQOJQ
+        \\bob@example.com|My:Pass|otpauth://totp/OpenAI:bob?secret=JBSWY3DPEHPK3PXP&digits=6&period=30
+    ;
+    var list = try vpn.manager.parseBatchCredentialsAlloc(allocator, text_batch);
+    defer {
+        for (list.items) |*item| item.deinit(allocator);
+        list.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqualStrings("alice@example.com", list.items[0].email);
+    try std.testing.expectEqualStrings("Pass123!", list.items[0].password);
+    try std.testing.expectEqualStrings("GEZDGNBVGY3TQOJQ", list.items[0].totp_secret);
+    try std.testing.expectEqualStrings("bob@example.com", list.items[1].email);
+    try std.testing.expectEqualStrings("My:Pass", list.items[1].password);
+    try std.testing.expect(std.mem.startsWith(u8, list.items[1].totp_secret, "otpauth://totp/"));
+
+    const json_batch =
+        \\[{"email":"carol@example.com","password":"pw","2fa":"JBSWY3DPEHPK3PXP"}]
+    ;
+    var jlist = try vpn.manager.parseBatchCredentialsAlloc(allocator, json_batch);
+    defer {
+        for (jlist.items) |*item| item.deinit(allocator);
+        jlist.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), jlist.items.len);
+    try std.testing.expectEqualStrings("carol@example.com", jlist.items[0].email);
+    try std.testing.expectEqualStrings("JBSWY3DPEHPK3PXP", jlist.items[0].totp_secret);
+}
+
+test "VPN store persists account credentials per profile, preserves across re-sync, and transfers on failover" {
+    const allocator = std.testing.allocator;
+    var store = vpn.store.VpnStore.initEmpty();
+    defer store.deinit(allocator);
+
+    _ = try store.upsertVerifiedProfile(allocator, try makeFakeProfile(allocator, "vpn-p1", "50.7.87.201", 18301, 20));
+    _ = try store.upsertVerifiedProfile(allocator, try makeFakeProfile(allocator, "vpn-p2", "50.7.87.202", 18303, 30));
+
+    try store.setProfileCredentials(allocator, "vpn-p1", "alice@example.com", "secret-pw", "JBSWY3DPEHPK3PXP");
+    // Assigned profile is excluded from unassigned reserve count & auto-pick for other accounts.
+    try std.testing.expectEqual(@as(usize, 1), store.reserveCount());
+    const best_other = store.findBestAvailableProfileIndex(null, null).?;
+    try std.testing.expectEqualStrings("vpn-p2", store.profiles.items[best_other].id);
+
+    // Re-syncing vpn-p1 preserves saved credentials.
+    _ = try store.upsertVerifiedProfile(allocator, try makeFakeProfile(allocator, "vpn-p1", "50.7.87.201", 18301, 15));
+    const after_resync = store.findProfileByEmailConst("ALICE@example.com").?;
+    try std.testing.expectEqualStrings("secret-pw", after_resync.account_password.?);
+    try std.testing.expectEqualStrings("JBSWY3DPEHPK3PXP", after_resync.totp_secret.?);
+
+    // JSON round-trip preserves credentials.
+    const json = try vpn.store.serializeStoreJsonAlloc(allocator, &store);
+    defer allocator.free(json);
+    var reloaded = try vpn.store.parseStoreJson(allocator, json);
+    defer reloaded.deinit(allocator);
+    const p1 = reloaded.findProfileByIdConst("vpn-p1").?;
+    try std.testing.expectEqualStrings("alice@example.com", p1.account_email.?);
+    try std.testing.expectEqualStrings("secret-pw", p1.account_password.?);
+    try std.testing.expectEqualStrings("JBSWY3DPEHPK3PXP", p1.totp_secret.?);
+
+    // Transfer credentials on failover moves them from vpn-p1 to vpn-p2 cleanly.
+    try reloaded.transferProfileCredentials(allocator, "vpn-p1", "vpn-p2");
+    try std.testing.expect(reloaded.findProfileByIdConst("vpn-p1").?.account_email == null);
+    const p2 = reloaded.findProfileByIdConst("vpn-p2").?;
+    try std.testing.expectEqualStrings("alice@example.com", p2.account_email.?);
+    try std.testing.expectEqualStrings("secret-pw", p2.account_password.?);
+    try std.testing.expectEqualStrings("JBSWY3DPEHPK3PXP", p2.totp_secret.?);
+}
+
+test "Multi-window OAuth callback broker routes concurrent callbacks strictly by state" {
+    const allocator = std.testing.allocator;
+    const io = app_runtime.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_path = try app_runtime.realPathFileAlloc(allocator, tmp.dir, ".");
+    defer allocator.free(home_path);
+
+    const loopback0: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var target_a = try loopback0.listen(io, .{ .reuse_address = true });
+    defer target_a.deinit(io);
+    const port_a = target_a.socket.address.getPort();
+
+    var target_b = try loopback0.listen(io, .{ .reuse_address = true });
+    defer target_b.deinit(io);
+    const port_b = target_b.socket.address.getPort();
+
+    var stop_targets = std.atomic.Value(bool).init(false);
+    var ctx_a: MockUpstreamCtx = .{ .io = io, .server = &target_a, .body = "CALLBACK_FOR_WINDOW_A", .stop = &stop_targets };
+    var ctx_b: MockUpstreamCtx = .{ .io = io, .server = &target_b, .body = "CALLBACK_FOR_WINDOW_B", .stop = &stop_targets };
+    const ta = try std.Thread.spawn(.{}, MockUpstreamCtx.run, .{&ctx_a});
+    const tb = try std.Thread.spawn(.{}, MockUpstreamCtx.run, .{&ctx_b});
+    defer {
+        stop_targets.store(true, .release);
+        _ = vpn.probe.isLoopbackPortOpen(port_a);
+        _ = vpn.probe.isLoopbackPortOpen(port_b);
+        ta.join();
+        tb.join();
+    }
+
+    const state_a_path = try vpn.browser_login.oauthStatePortFilePathAlloc(allocator, home_path, "state_window_A_1234");
+    defer allocator.free(state_a_path);
+    const port_a_str = try allocator.print("{d}\n", .{port_a});
+    defer allocator.free(port_a_str);
+    try vpn.store.writePrivateAtomicFile(allocator, state_a_path, port_a_str);
+
+    const state_b_path = try vpn.browser_login.oauthStatePortFilePathAlloc(allocator, home_path, "state_window_B_5678");
+    defer allocator.free(state_b_path);
+    const port_b_str = try allocator.print("{d}\n", .{port_b});
+    defer allocator.free(port_b_str);
+    try vpn.store.writePrivateAtomicFile(allocator, state_b_path, port_b_str);
+
+    const broker_port = try vpn.probe.pickEphemeralLoopbackPort();
+    const BrokerThread = struct {
+        fn run(alloc: std.mem.Allocator, home: []const u8, port: u16) void {
+            vpn.browser_login.runOAuthBrokerServer(alloc, home, port, false) catch {};
+        }
+    };
+    const broker_t = try std.Thread.spawn(.{}, BrokerThread.run, .{ allocator, home_path, broker_port });
+    defer {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(broker_port) };
+        if (addr.connect(io, .{ .mode = .stream })) |s| {
+            defer s.close(io);
+            var wb: [256]u8 = undefined;
+            var w = s.writer(io, &wb);
+            w.interface.writeAll("POST /_codex_auth_oauth_broker/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch {};
+            w.interface.flush() catch {};
+        } else |_| {}
+        broker_t.join();
+    }
+    try std.testing.expect(vpn.probe.waitForLoopbackPort(broker_port, 2000));
+
+    const sendRawGet = struct {
+        fn call(alloc: std.mem.Allocator, port: u16, path: []const u8) ![]u8 {
+            const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+            const s = try addr.connect(app_runtime.io(), .{ .mode = .stream });
+            defer s.close(app_runtime.io());
+            var wb: [512]u8 = undefined;
+            var w = s.writer(app_runtime.io(), &wb);
+            try w.interface.print("GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{path});
+            try w.interface.flush();
+            var resp = std.ArrayList(u8).empty;
+            errdefer resp.deinit(alloc);
+            var rb: [512]u8 = undefined;
+            while (true) {
+                var sl: [1][]u8 = .{&rb};
+                const n = s.read(app_runtime.io(), &sl) catch break;
+                if (n == 0) break;
+                try resp.appendSlice(alloc, rb[0..n]);
+            }
+            return try resp.toOwnedSlice(alloc);
+        }
+    }.call;
+
+    // Out-of-order completion: Window B finishes before Window A!
+    const resp_b = try sendRawGet(allocator, broker_port, "/auth/callback?code=cb&state=state_window_B_5678");
+    defer allocator.free(resp_b);
+    try std.testing.expect(std.mem.find(u8, resp_b, "CALLBACK_FOR_WINDOW_B") != null);
+
+    const resp_a = try sendRawGet(allocator, broker_port, "/auth/callback?code=ca&state=state_window_A_1234");
+    defer allocator.free(resp_a);
+    try std.testing.expect(std.mem.find(u8, resp_a, "CALLBACK_FOR_WINDOW_A") != null);
+}
+
+test "CLI parser supports vpn accounts, vpn totp, and login 2FA flags without leaks" {
+    const allocator = std.testing.allocator;
+
+    const add_args = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "add", "a@b.com", "pw", "JBSWY3DPEHPK3PXP", "--profile", "vpn-1" };
+    var r_add = try cli.commands.parseArgs(allocator, &add_args);
+    cli.commands.freeParseResult(allocator, &r_add);
+
+    const imp_args = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "import", "/tmp/accts.txt" };
+    var r_imp = try cli.commands.parseArgs(allocator, &imp_args);
+    cli.commands.freeParseResult(allocator, &r_imp);
+
+    const log_batch = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "login", "--all" };
+    var r_lb = try cli.commands.parseArgs(allocator, &log_batch);
+    cli.commands.freeParseResult(allocator, &r_lb);
+
+    const totp_args = [_][:0]const u8{ "codex-auth", "vpn", "totp", "a@b.com", "--watch", "--copy" };
+    var r_totp = try cli.commands.parseArgs(allocator, &totp_args);
+    cli.commands.freeParseResult(allocator, &r_totp);
+
+    const login_2fa = [_][:0]const u8{ "codex-auth", "login", "--email", "a@b.com", "--password", "pw", "--totp", "JBSWY3DPEHPK3PXP", "--no-activate" };
+    var r_l2 = try cli.commands.parseArgs(allocator, &login_2fa);
+    cli.commands.freeParseResult(allocator, &r_l2);
+
+    // Bad-flag leak checks.
+    const bad_add = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "add", "a@b.com", "pw", "--unknown" };
+    var r_ba = try cli.commands.parseArgs(allocator, &bad_add);
+    cli.commands.freeParseResult(allocator, &r_ba);
+
+    const bad_login = [_][:0]const u8{ "codex-auth", "login", "--email", "a@b.com", "--password", "pw", "--totp", "JBSWY3DPEHPK3PXP", "--bad" };
+    var r_bl = try cli.commands.parseArgs(allocator, &bad_login);
+    cli.commands.freeParseResult(allocator, &r_bl);
+}

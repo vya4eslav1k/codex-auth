@@ -13,8 +13,12 @@ pub const ListOptions = struct {
 pub const LoginOptions = struct {
     device_auth: bool = false,
     vpn_profile_id: ?[]u8 = null,
+    email: ?[]u8 = null,
+    password: ?[]u8 = null,
+    totp_secret: ?[]u8 = null,
     clean_browser: bool = false,
     no_clean_browser: bool = false,
+    no_activate: bool = false,
 };
 pub const ImportSource = enum { standard, cpa };
 pub const ImportOptions = struct {
@@ -133,6 +137,33 @@ pub const VpnGatewayOptions = struct {
 pub const VpnEnvOptions = struct {
     selector: ?[]u8 = null,
 };
+pub const VpnAccountsAddOptions = struct {
+    email: []u8,
+    password: []u8,
+    totp_secret: []u8,
+    profile_id: ?[]u8 = null,
+};
+pub const VpnAccountsImportOptions = struct {
+    path: []u8,
+};
+pub const VpnAccountsLoginOptions = struct {
+    selector: ?[]u8 = null,
+    all: bool = false,
+};
+pub const VpnAccountsOptions = union(enum) {
+    add: VpnAccountsAddOptions,
+    import_batch: VpnAccountsImportOptions,
+    list: void,
+    login: VpnAccountsLoginOptions,
+};
+pub const VpnTotpOptions = struct {
+    target: []u8,
+    watch: bool = false,
+    copy: bool = false,
+};
+pub const VpnOAuthBrokerOptions = struct {
+    port: u16 = 1455,
+};
 pub const VpnOptions = union(enum) {
     sync: VpnSyncOptions,
     status: VpnStatusOptions,
@@ -142,6 +173,9 @@ pub const VpnOptions = union(enum) {
     gateway: VpnGatewayOptions,
     env: VpnEnvOptions,
     toggle: bool,
+    accounts: VpnAccountsOptions,
+    totp: VpnTotpOptions,
+    oauth_broker: VpnOAuthBrokerOptions,
 };
 pub const ExecOptions = struct {
     account_selector: ?[]u8 = null,

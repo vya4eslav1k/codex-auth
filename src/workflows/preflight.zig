@@ -83,7 +83,10 @@ pub fn isHandledCliError(err: anyerror) bool {
         err == error.LocalVpnClientConfigNotFound or
         err == error.OAuthStateMismatch or
         err == error.OAuthCallbackPortInUse or
-        err == error.OAuthCallbackTimedOut;
+        err == error.OAuthCallbackTimedOut or
+        err == error.InvalidTotpSecret or
+        err == error.InvalidBatchCredentialsFormat or
+        err == error.NoConfiguredAccountProfiles;
 }
 
 pub fn printHandledVpnErrorIfNeeded(err: anyerror) void {
@@ -113,6 +116,9 @@ pub fn printHandledVpnErrorIfNeeded(err: anyerror) void {
         error.OAuthStateMismatch => "OAuth login aborted: callback state mismatch.",
         error.OAuthCallbackPortInUse => "OAuth callback port 127.0.0.1:1455 is already in use by another process.",
         error.OAuthCallbackTimedOut => "Timed out waiting for OAuth login callback in browser.",
+        error.InvalidTotpSecret => "Invalid 2FA TOTP secret (expected RFC 4648 Base32 secret or otpauth://totp/... URI).",
+        error.InvalidBatchCredentialsFormat => "Invalid account credentials batch format (expected `email:password:totp_secret` lines or JSON array).",
+        error.NoConfiguredAccountProfiles => "No saved account profiles found. Run `codex-auth vpn accounts import <file>` or `codex-auth vpn accounts add` first.",
         else => null,
     };
     if (msg) |text| {

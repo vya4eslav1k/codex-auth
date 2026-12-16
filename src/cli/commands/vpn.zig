@@ -19,6 +19,9 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
     if (std.mem.eql(u8, sub, "env")) return parseEnv(allocator, args[1..]);
     if (std.mem.eql(u8, sub, "enable")) return parseToggle(allocator, args[1..], true);
     if (std.mem.eql(u8, sub, "disable")) return parseToggle(allocator, args[1..], false);
+    if (std.mem.eql(u8, sub, "accounts")) return parseAccounts(allocator, args[1..]);
+    if (std.mem.eql(u8, sub, "totp")) return parseTotp(allocator, args[1..]);
+    if (std.mem.eql(u8, sub, "oauth-broker")) return parseOAuthBroker(allocator, args[1..]);
 
     return common.usageErrorResult(allocator, .vpn, "unknown `vpn` subcommand `{s}`.", .{sub});
 }
@@ -221,4 +224,153 @@ fn parseToggle(allocator: std.mem.Allocator, args: []const [:0]const u8, enabled
         return common.usageErrorResult(allocator, .vpn, "unexpected argument `{s}` for `vpn {s}`.", .{ arg, if (enabled) "enable" else "disable" });
     }
     return .{ .command = .{ .vpn = .{ .toggle = enabled } } };
+}
+
+fn parseAccounts(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    if (args.len == 0) return .{ .command = .{ .vpn = .{ .accounts = .list } } };
+    const sub = std.mem.sliceTo(args[0], 0);
+    if (common.isHelpFlag(sub)) return .{ .command = .{ .help = .vpn } };
+
+    if (std.mem.eql(u8, sub, "list")) {
+        if (args.len > 1) return common.usageErrorResult(allocator, .vpn, "unexpected argument for `vpn accounts list`.", .{});
+        return .{ .command = .{ .vpn = .{ .accounts = .list } } };
+    }
+    if (std.mem.eql(u8, sub, "add")) return parseAccountsAdd(allocator, args[1..]);
+    if (std.mem.eql(u8, sub, "import")) return parseAccountsImport(allocator, args[1..]);
+    if (std.mem.eql(u8, sub, "login")) return parseAccountsLogin(allocator, args[1..]);
+
+    return common.usageErrorResult(allocator, .vpn, "unknown `vpn accounts` subcommand `{s}` (expected add, import, list, or login).", .{sub});
+}
+
+fn parseAccountsAdd(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    var positionals: [3]?[]u8 = .{ null, null, null };
+    var pos_count: usize = 0;
+    var profile_id: ?[]u8 = null;
+    var keep = false;
+    defer if (!keep) {
+        for (positionals) |p| if (p) |v| allocator.free(v);
+        if (profile_id) |p| allocator.free(p);
+    };
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = std.mem.sliceTo(args[i], 0);
+        if (common.isHelpFlag(arg)) return .{ .command = .{ .help = .vpn } };
+        if (std.mem.eql(u8, arg, "--profile")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .vpn, "`--profile` requires a profile ID.", .{});
+            if (profile_id) |old| allocator.free(old);
+            profile_id = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn accounts add`.", .{arg});
+        if (pos_count >= 3) return common.usageErrorResult(allocator, .vpn, "too many arguments for `vpn accounts add` (expected <email> <password> [<totp-secret>]).", .{});
+        positionals[pos_count] = try allocator.dupe(u8, arg);
+        pos_count += 1;
+    }
+
+    if (pos_count < 2) {
+        return common.usageErrorResult(allocator, .vpn, "`vpn accounts add` requires `<email> <password> [<totp-secret>]`.", .{});
+    }
+    const email = positionals[0].?;
+    const password = positionals[1].?;
+    const totp_secret = positionals[2] orelse try allocator.dupe(u8, "");
+    keep = true;
+    return .{ .command = .{ .vpn = .{ .accounts = .{ .add = .{
+        .email = email,
+        .password = password,
+        .totp_secret = totp_secret,
+        .profile_id = profile_id,
+    } } } } };
+}
+
+fn parseAccountsImport(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    if (args.len == 0) return common.usageErrorResult(allocator, .vpn, "`vpn accounts import` requires a file path (or `-` for stdin).", .{});
+    const first = std.mem.sliceTo(args[0], 0);
+    if (common.isHelpFlag(first)) return .{ .command = .{ .help = .vpn } };
+    if (args.len > 1) return common.usageErrorResult(allocator, .vpn, "too many arguments for `vpn accounts import`.", .{});
+    return .{ .command = .{ .vpn = .{ .accounts = .{ .import_batch = .{
+        .path = try allocator.dupe(u8, first),
+    } } } } };
+}
+
+fn parseAccountsLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    var selector: ?[]u8 = null;
+    var all = false;
+    var keep = false;
+    defer if (!keep) {
+        if (selector) |s| allocator.free(s);
+    };
+
+    for (args) |raw| {
+        const arg = std.mem.sliceTo(raw, 0);
+        if (common.isHelpFlag(arg)) return .{ .command = .{ .help = .vpn } };
+        if (std.mem.eql(u8, arg, "--all")) {
+            all = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn accounts login`.", .{arg});
+        if (selector != null) return common.usageErrorResult(allocator, .vpn, "too many arguments for `vpn accounts login`.", .{});
+        selector = try allocator.dupe(u8, arg);
+    }
+
+    if (selector == null and !all) all = true;
+    keep = true;
+    return .{ .command = .{ .vpn = .{ .accounts = .{ .login = .{
+        .selector = selector,
+        .all = all,
+    } } } } };
+}
+
+fn parseTotp(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    var target: ?[]u8 = null;
+    var watch = false;
+    var copy = false;
+    var keep = false;
+    defer if (!keep) {
+        if (target) |t| allocator.free(t);
+    };
+
+    for (args) |raw| {
+        const arg = std.mem.sliceTo(raw, 0);
+        if (common.isHelpFlag(arg)) return .{ .command = .{ .help = .vpn } };
+        if (std.mem.eql(u8, arg, "--watch") or std.mem.eql(u8, arg, "-w")) {
+            watch = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--copy") or std.mem.eql(u8, arg, "-c")) {
+            copy = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn totp`.", .{arg});
+        if (target != null) return common.usageErrorResult(allocator, .vpn, "too many arguments for `vpn totp`.", .{});
+        target = try allocator.dupe(u8, arg);
+    }
+
+    const owned_target = target orelse return common.usageErrorResult(allocator, .vpn, "`vpn totp` requires an email, profile ID, or Base32/otpauth secret.", .{});
+    keep = true;
+    return .{ .command = .{ .vpn = .{ .totp = .{
+        .target = owned_target,
+        .watch = watch,
+        .copy = copy,
+    } } } };
+}
+
+fn parseOAuthBroker(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
+    var port: u16 = 1455;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = std.mem.sliceTo(args[i], 0);
+        if (common.isHelpFlag(arg)) return .{ .command = .{ .help = .vpn } };
+        if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .vpn, "`--port` requires a value.", .{});
+            const val = std.mem.sliceTo(args[i], 0);
+            port = std.fmt.parseInt(u16, val, 10) catch
+                return common.usageErrorResult(allocator, .vpn, "invalid `--port` value `{s}`.", .{val});
+            continue;
+        }
+        return common.usageErrorResult(allocator, .vpn, "unexpected argument `{s}` for `vpn oauth-broker`.", .{arg});
+    }
+    return .{ .command = .{ .vpn = .{ .oauth_broker = .{ .port = port } } } };
 }

@@ -11,6 +11,15 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
     var keep = false;
     defer if (!keep) {
         if (opts.vpn_profile_id) |pid| allocator.free(pid);
+        if (opts.email) |e| allocator.free(e);
+        if (opts.password) |p| {
+            @memset(p, 0);
+            allocator.free(p);
+        }
+        if (opts.totp_secret) |s| {
+            @memset(s, 0);
+            allocator.free(s);
+        }
     };
 
     var i: usize = 0;
@@ -31,11 +40,42 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
             opts.no_clean_browser = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--no-activate")) {
+            opts.no_activate = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--vpn")) {
             i += 1;
-            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--vpn` requires a profile ID.", .{});
+            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--vpn` requires a profile ID or email.", .{});
             if (opts.vpn_profile_id) |old| allocator.free(old);
             opts.vpn_profile_id = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--email")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--email` requires a value.", .{});
+            if (opts.email) |old| allocator.free(old);
+            opts.email = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--password")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--password` requires a value.", .{});
+            if (opts.password) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            opts.password = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--totp")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--totp` requires a Base32 secret or otpauth:// URI.", .{});
+            if (opts.totp_secret) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            opts.totp_secret = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             continue;
         }
         if (common.isHelpFlag(arg)) return common.usageErrorResult(allocator, .login, "`--help` must be used by itself for `login`.", .{});

@@ -74,6 +74,9 @@ pub const VpnProfile = struct {
     last_checked_at: i64 = 0,
     failure_count: u32 = 0,
     outbound_json: []u8,
+    account_email: ?[]u8 = null,
+    account_password: ?[]u8 = null,
+    totp_secret: ?[]u8 = null,
 
     pub fn deinit(self: *VpnProfile, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -83,6 +86,15 @@ pub const VpnProfile = struct {
         allocator.free(self.pinned_egress_ip);
         allocator.free(self.country);
         allocator.free(self.outbound_json);
+        if (self.account_email) |v| allocator.free(v);
+        if (self.account_password) |v| {
+            @memset(v, 0);
+            allocator.free(v);
+        }
+        if (self.totp_secret) |v| {
+            @memset(v, 0);
+            allocator.free(v);
+        }
         self.* = undefined;
     }
 
@@ -101,6 +113,12 @@ pub const VpnProfile = struct {
         errdefer allocator.free(country);
         const outbound_json = try allocator.dupe(u8, self.outbound_json);
         errdefer allocator.free(outbound_json);
+        const account_email = if (self.account_email) |v| try allocator.dupe(u8, v) else null;
+        errdefer if (account_email) |v| allocator.free(v);
+        const account_password = if (self.account_password) |v| try allocator.dupe(u8, v) else null;
+        errdefer if (account_password) |v| allocator.free(v);
+        const totp_secret = if (self.totp_secret) |v| try allocator.dupe(u8, v) else null;
+        errdefer if (totp_secret) |v| allocator.free(v);
         return .{
             .id = id,
             .remark = remark,
@@ -117,6 +135,9 @@ pub const VpnProfile = struct {
             .last_checked_at = self.last_checked_at,
             .failure_count = self.failure_count,
             .outbound_json = outbound_json,
+            .account_email = account_email,
+            .account_password = account_password,
+            .totp_secret = totp_secret,
         };
     }
 };
@@ -202,6 +223,101 @@ pub const VpnStore = struct {
             if (std.mem.eql(u8, p.pinned_egress_ip, egress_ip)) return idx;
         }
         return null;
+    }
+
+    pub fn findProfileIndexByEmail(self: *const VpnStore, email: []const u8) ?usize {
+        for (self.profiles.items, 0..) |*p, idx| {
+            if (p.account_email) |pe| {
+                if (std.ascii.eqlIgnoreCase(pe, email)) return idx;
+            }
+        }
+        return null;
+    }
+
+    pub fn findProfileByEmail(self: *VpnStore, email: []const u8) ?*VpnProfile {
+        const idx = self.findProfileIndexByEmail(email) orelse return null;
+        return &self.profiles.items[idx];
+    }
+
+    pub fn findProfileByEmailConst(self: *const VpnStore, email: []const u8) ?*const VpnProfile {
+        const idx = self.findProfileIndexByEmail(email) orelse return null;
+        return &self.profiles.items[idx];
+    }
+
+    pub fn setProfileCredentials(
+        self: *VpnStore,
+        allocator: std.mem.Allocator,
+        profile_id: []const u8,
+        email: ?[]const u8,
+        password: ?[]const u8,
+        totp_secret: ?[]const u8,
+    ) !void {
+        const prof = self.findProfileById(profile_id) orelse return error.VpnProfileNotFound;
+        if (email) |val| {
+            const duped = if (val.len > 0) try allocator.dupe(u8, val) else null;
+            if (prof.account_email) |old| allocator.free(old);
+            prof.account_email = duped;
+        }
+        if (password) |val| {
+            const duped = if (val.len > 0) try allocator.dupe(u8, val) else null;
+            if (prof.account_password) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            prof.account_password = duped;
+        }
+        if (totp_secret) |val| {
+            const duped = if (val.len > 0) try allocator.dupe(u8, val) else null;
+            if (prof.totp_secret) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            prof.totp_secret = duped;
+        }
+    }
+
+    /// Move saved login credentials from an old (dead/drifted) profile to a new failover profile.
+    pub fn transferProfileCredentials(
+        self: *VpnStore,
+        allocator: std.mem.Allocator,
+        from_profile_id: []const u8,
+        to_profile_id: []const u8,
+    ) !void {
+        if (std.mem.eql(u8, from_profile_id, to_profile_id)) return;
+        const from_idx = self.findProfileIndexById(from_profile_id) orelse return;
+        const to_idx = self.findProfileIndexById(to_profile_id) orelse return;
+        const src = &self.profiles.items[from_idx];
+        const dst = &self.profiles.items[to_idx];
+
+        if (src.account_email) |v| {
+            const duped = try allocator.dupe(u8, v);
+            if (dst.account_email) |old| allocator.free(old);
+            dst.account_email = duped;
+            allocator.free(v);
+            src.account_email = null;
+        }
+        if (src.account_password) |v| {
+            const duped = try allocator.dupe(u8, v);
+            if (dst.account_password) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            dst.account_password = duped;
+            @memset(v, 0);
+            allocator.free(v);
+            src.account_password = null;
+        }
+        if (src.totp_secret) |v| {
+            const duped = try allocator.dupe(u8, v);
+            if (dst.totp_secret) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            dst.totp_secret = duped;
+            @memset(v, 0);
+            allocator.free(v);
+            src.totp_secret = null;
+        }
     }
 
     pub fn findBindingIndexByAccountKey(self: *const VpnStore, account_key: []const u8) ?usize {
@@ -298,12 +414,27 @@ pub const VpnStore = struct {
                 owned.deinit(allocator);
                 return .ip_drift_detected;
             }
-            // Preserve allocated local ports so running tunnels stay stable.
+            // Preserve allocated local ports AND saved account credentials so running tunnels & creds stay intact.
             const http_port = existing.local_http_port;
             const socks_port = existing.local_socks_port;
+            const saved_email = existing.account_email;
+            const saved_password = existing.account_password;
+            const saved_totp = existing.totp_secret;
+            existing.account_email = null;
+            existing.account_password = null;
+            existing.totp_secret = null;
             existing.deinit(allocator);
             owned.local_http_port = http_port;
             owned.local_socks_port = socks_port;
+            if (owned.account_email == null) owned.account_email = saved_email else if (saved_email) |v| allocator.free(v);
+            if (owned.account_password == null) owned.account_password = saved_password else if (saved_password) |v| {
+                @memset(v, 0);
+                allocator.free(v);
+            }
+            if (owned.totp_secret == null) owned.totp_secret = saved_totp else if (saved_totp) |v| {
+                @memset(v, 0);
+                allocator.free(v);
+            }
             self.profiles.items[idx] = owned;
             return .updated;
         }
@@ -428,6 +559,8 @@ pub const VpnStore = struct {
             }
             if (self.isProfileBoundToOther(p.id, account_key)) continue;
             if (self.isEgressIpBoundToOther(p.pinned_egress_ip, account_key)) continue;
+            // Skip profiles already assigned to a pre-configured account email (unless no account_key conflict exists for that exact profile).
+            if (p.account_email != null and (existing_binding == null or !std.mem.eql(u8, existing_binding.?.profile_id, p.id))) continue;
 
             const was_prev = if (existing_binding) |b| b.hasPreviousProfile(p.id) else false;
             const latency = p.latency_ms orelse (std.math.maxInt(u64) - 1);
@@ -457,7 +590,7 @@ pub const VpnStore = struct {
         var count: usize = 0;
         for (self.profiles.items) |*p| {
             if (p.status != .healthy) continue;
-            if (!self.isProfileBoundToOther(p.id, null) and !self.isEgressIpBoundToOther(p.pinned_egress_ip, null)) {
+            if (p.account_email == null and !self.isProfileBoundToOther(p.id, null) and !self.isEgressIpBoundToOther(p.pinned_egress_ip, null)) {
                 count += 1;
             }
         }
@@ -676,6 +809,12 @@ pub fn parseStoreJson(allocator: std.mem.Allocator, data: []const u8) !VpnStore 
                 errdefer allocator.free(country);
                 const outbound_json = try allocator.dupe(u8, outbound_s);
                 errdefer allocator.free(outbound_json);
+                const account_email = if (jsonString(obj, "account_email")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
+                errdefer if (account_email) |v| allocator.free(v);
+                const account_password = if (jsonString(obj, "account_password")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
+                errdefer if (account_password) |v| allocator.free(v);
+                const totp_secret = if (jsonString(obj, "totp_secret")) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
+                errdefer if (totp_secret) |v| allocator.free(v);
 
                 try store.profiles.append(allocator, .{
                     .id = id,
@@ -693,6 +832,9 @@ pub fn parseStoreJson(allocator: std.mem.Allocator, data: []const u8) !VpnStore 
                     .last_checked_at = jsonInt(obj, "last_checked_at") orelse 0,
                     .failure_count = if (jsonInt(obj, "failure_count")) |fc| clampedU32(fc) else 0,
                     .outbound_json = outbound_json,
+                    .account_email = account_email,
+                    .account_password = account_password,
+                    .totp_secret = totp_secret,
                 });
             }
         }
@@ -811,6 +953,18 @@ pub fn serializeStoreJsonAlloc(allocator: std.mem.Allocator, store: *const VpnSt
         try jw.write(p.failure_count);
         try jw.objectField("outbound_json");
         try jw.write(p.outbound_json);
+        if (p.account_email) |v| {
+            try jw.objectField("account_email");
+            try jw.write(v);
+        }
+        if (p.account_password) |v| {
+            try jw.objectField("account_password");
+            try jw.write(v);
+        }
+        if (p.totp_secret) |v| {
+            try jw.objectField("totp_secret");
+            try jw.write(v);
+        }
         try jw.endObject();
     }
     try jw.endArray();

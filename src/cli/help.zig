@@ -262,6 +262,11 @@ fn writeUsageLines(out: *std.Io.Writer, topic: HelpTopic) !void {
             try out.writeAll("  codex-auth vpn failover [<account-selector>|--all] [--force]\n");
             try out.writeAll("  codex-auth vpn gateway [--port <port>] [--daemon|--stop|--status]\n");
             try out.writeAll("  codex-auth vpn env [--account <account-selector>]\n");
+            try out.writeAll("  codex-auth vpn accounts add <email> <password> [<totp-secret>] [--profile <id>]\n");
+            try out.writeAll("  codex-auth vpn accounts import <file|->\n");
+            try out.writeAll("  codex-auth vpn accounts list\n");
+            try out.writeAll("  codex-auth vpn accounts login [<email|profile-id>|--all]\n");
+            try out.writeAll("  codex-auth vpn totp <email|profile-id|secret> [--watch] [--copy]\n");
             try out.writeAll("  codex-auth vpn enable|disable\n");
         },
         .exec => {
@@ -310,7 +315,11 @@ fn writeOptionLines(out: *std.Io.Writer, topic: HelpTopic) !void {
             try out.writeAll("  --clean-browser Open a fresh cache-free browser window for OAuth login/registration.\n");
             try out.writeAll("  --no-clean-browser\n");
             try out.writeAll("                  Use `codex login` directly instead of the cache-free browser flow.\n");
-            try out.writeAll("  --vpn <profile> Bind the new login session to a specific verified VPN profile.\n");
+            try out.writeAll("  --vpn <profile> Bind the new login session to a specific verified VPN profile or email.\n");
+            try out.writeAll("  --email <addr>  Select or record the account email for this login session.\n");
+            try out.writeAll("  --password <p>  Show password in the login terminal and store it on the bound profile.\n");
+            try out.writeAll("  --totp <secret> Live-generate auto-refreshing 6-digit 2FA codes during login.\n");
+            try out.writeAll("  --no-activate   Import and bind the account without switching the active session.\n");
         },
         .import_auth => {
             try out.writeAll("  <path>           Import one auth file or every supported auth file in a directory.\n");
