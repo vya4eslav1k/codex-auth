@@ -375,9 +375,29 @@ fn launchUsesWindowsPowerShellHost(launch: *const CodexLaunch) bool {
 }
 
 pub fn runCodexLogin(opts: types.LoginOptions, codex_home: []const u8) !void {
+    return runCodexLoginWithProxy(opts, codex_home, null);
+}
+
+pub fn runCodexLoginWithProxy(opts: types.LoginOptions, codex_home: []const u8, proxy_port: ?u16) !void {
     var env_map = try app_runtime.getEnvMap(app_runtime.scratchAllocator());
     defer env_map.deinit();
     try env_map.put("CODEX_HOME", codex_home);
+    if (proxy_port) |port| {
+        const proxy_url = try app_runtime.scratchAllocator().print("http://127.0.0.1:{d}", .{port});
+        defer app_runtime.scratchAllocator().free(proxy_url);
+        // Strip global VPN config override so `codext` uses this reserved login tunnel directly.
+        _ = env_map.swapRemove("CODEX_AUTH_VPN_CONFIG");
+        try env_map.put("CODEX_AUTH_LOGIN_PROXY", proxy_url);
+        try env_map.put("CODEX_AUTH_PINNED_PROXY", proxy_url);
+        try env_map.put("HTTP_PROXY", proxy_url);
+        try env_map.put("HTTPS_PROXY", proxy_url);
+        try env_map.put("ALL_PROXY", proxy_url);
+        try env_map.put("http_proxy", proxy_url);
+        try env_map.put("https_proxy", proxy_url);
+        try env_map.put("all_proxy", proxy_url);
+        try env_map.put("NO_PROXY", "localhost,127.0.0.1,::1");
+        try env_map.put("no_proxy", "localhost,127.0.0.1,::1");
+    }
 
     if (builtin.target.os.tag == .windows) {
         var candidates = try collectWindowsCodexPathsAlloc(app_runtime.scratchAllocator());

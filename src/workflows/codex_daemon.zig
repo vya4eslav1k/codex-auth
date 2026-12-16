@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const runtime = @import("../core/runtime.zig");
+const vpn = @import("../vpn/root.zig");
 
 pub const restart_timeout_ms = 120_000;
 pub const reload_timeout_ms = 10_000;
@@ -187,6 +188,24 @@ pub const Client = struct {
         var env = try runtime.currentEnviron().createMap(self.allocator);
         defer env.deinit();
         try env.put("CODEX_HOME", self.codex_home);
+        var loaded_opt = try vpn.store.loadStoreForCodexHome(self.allocator, self.codex_home);
+        if (loaded_opt) |*loaded| {
+            defer self.allocator.free(loaded.path);
+            defer loaded.store.deinit(self.allocator);
+            if (loaded.store.enabled) {
+                try vpn.gateway.ensureGatewayDaemonRunning(self.allocator, self.codex_home, loaded.store.gateway_port);
+                const gw_url = try self.allocator.print("http://127.0.0.1:{d}", .{loaded.store.gateway_port});
+                defer self.allocator.free(gw_url);
+                try env.put("HTTP_PROXY", gw_url);
+                try env.put("HTTPS_PROXY", gw_url);
+                try env.put("ALL_PROXY", gw_url);
+                try env.put("http_proxy", gw_url);
+                try env.put("https_proxy", gw_url);
+                try env.put("all_proxy", gw_url);
+                try env.put("NO_PROXY", "localhost,127.0.0.1,::1");
+                try env.put("no_proxy", "localhost,127.0.0.1,::1");
+            }
+        }
         var child = try std.process.spawn(io, .{
             .argv = &.{ self.executable, "app-server", "daemon", command },
             .environ_map = &env,

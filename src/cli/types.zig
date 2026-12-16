@@ -12,6 +12,16 @@ pub const ListOptions = struct {
 };
 pub const LoginOptions = struct {
     device_auth: bool = false,
+    vpn_profile_id: ?[]u8 = null,
+    email: ?[]u8 = null,
+    password: ?[]u8 = null,
+    totp_secret: ?[]u8 = null,
+    creds_line: ?[]u8 = null,
+    clean_browser: bool = false,
+    no_clean_browser: bool = false,
+    no_activate: bool = false,
+    terminal: bool = false,
+    no_prompt: bool = false,
 };
 pub const ImportSource = enum { standard, cpa };
 pub const ImportOptions = struct {
@@ -88,6 +98,94 @@ pub const AppOptions = struct {
     platform: ?AppPlatform = null,
     inherit_stdio: bool = false,
 };
+pub const VpnSyncSource = enum {
+    auto,
+    happ,
+    hiddify,
+    file,
+    url,
+};
+pub const VpnSyncOptions = struct {
+    source: VpnSyncSource = .auto,
+    source_path: ?[]u8 = null,
+    config_path: ?[]u8 = null,
+    limit: usize = 8,
+    double_check_static: bool = true,
+    avoid_default_ip: bool = true,
+};
+pub const VpnStatusOptions = struct {
+    json: bool = false,
+};
+pub const VpnBindOptions = struct {
+    selector: []u8,
+    profile_id: ?[]u8 = null,
+};
+pub const VpnCheckOptions = struct {
+    selector: ?[]u8 = null,
+};
+pub const VpnFailoverOptions = struct {
+    selector: ?[]u8 = null,
+    force: bool = false,
+};
+pub const VpnGatewayAction = enum {
+    run_foreground,
+    start_daemon,
+    stop,
+    status,
+};
+pub const VpnGatewayOptions = struct {
+    port: ?u16 = null,
+    action: VpnGatewayAction = .run_foreground,
+};
+pub const VpnEnvOptions = struct {
+    selector: ?[]u8 = null,
+};
+pub const VpnAccountsAddOptions = struct {
+    email: []u8,
+    password: []u8,
+    totp_secret: []u8,
+    raw_line: ?[]u8 = null,
+    profile_id: ?[]u8 = null,
+};
+pub const VpnAccountsImportOptions = struct {
+    path: []u8,
+};
+pub const VpnAccountsLoginOptions = struct {
+    selector: ?[]u8 = null,
+    creds_line: ?[]u8 = null,
+    all: bool = false,
+};
+pub const VpnAccountsOptions = union(enum) {
+    add: VpnAccountsAddOptions,
+    import_batch: VpnAccountsImportOptions,
+    list: void,
+    login: VpnAccountsLoginOptions,
+};
+pub const VpnTotpOptions = struct {
+    target: []u8,
+    watch: bool = false,
+    copy: bool = false,
+};
+pub const VpnOAuthBrokerOptions = struct {
+    port: u16 = 1455,
+};
+pub const VpnOptions = union(enum) {
+    sync: VpnSyncOptions,
+    status: VpnStatusOptions,
+    bind: VpnBindOptions,
+    check: VpnCheckOptions,
+    failover: VpnFailoverOptions,
+    gateway: VpnGatewayOptions,
+    env: VpnEnvOptions,
+    toggle: bool,
+    accounts: VpnAccountsOptions,
+    totp: VpnTotpOptions,
+    oauth_broker: VpnOAuthBrokerOptions,
+};
+pub const ExecOptions = struct {
+    account_selector: ?[]u8 = null,
+    argv: [][]const u8,
+};
 pub const HelpTopic = enum {
     top_level,
     list,
@@ -102,6 +200,8 @@ pub const HelpTopic = enum {
     completion,
     config,
     app,
+    vpn,
+    exec,
 };
 
 pub const Command = union(enum) {
@@ -118,6 +218,8 @@ pub const Command = union(enum) {
     complete_request: CompleteRequest,
     config: ConfigOptions,
     app: AppOptions,
+    vpn: VpnOptions,
+    exec: ExecOptions,
     version: void,
     help: HelpTopic,
 };

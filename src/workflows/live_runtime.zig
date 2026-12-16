@@ -5,6 +5,7 @@ const display_rows = @import("../tui/display.zig");
 const registry = @import("../registry/root.zig");
 const active_auth = @import("active_auth.zig");
 const daemon = @import("codex_daemon.zig");
+const vpn = @import("../vpn/root.zig");
 const targets = @import("targets.zig");
 const workflow_env = @import("env.zig");
 const live_types = @import("live_types.zig");
@@ -501,6 +502,9 @@ pub fn removeSelectedAccountsAndPersist(
     if (replacement_account_key) |key| {
         if (allow_auth_file_update) {
             try registry.replaceActiveAuthWithAccountByKeyPreservingPrevious(allocator, codex_home, reg, key);
+            if (vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+                vpn.manager.syncGatewayAfterRegistryMutation(allocator, codex_home, key) catch {};
+            }
         } else {
             try registry.setActiveAccountKeyPreservingPrevious(allocator, reg, key);
         }
@@ -527,8 +531,28 @@ pub fn switchLiveRuntimeApplySelection(
         try registry.saveRegistry(allocator, runtime.codex_home, &reg);
     }
 
-    try registry.activateAccountByKey(allocator, runtime.codex_home, &reg, account_key);
+    const prev_active_key: ?[]u8 = if (reg.active_account_key) |ak| try allocator.dupe(u8, ak) else null;
+    defer if (prev_active_key) |k| allocator.free(k);
+
+    // Hermetic VPN isolation (Phase 1): pause gateway & cut previous account's connections
+    // BEFORE updating auth.json.
+    var route_info_opt = try vpn.manager.prepareSwitchTransition(allocator, runtime.codex_home, account_key);
+    const has_vpn = route_info_opt != null;
+    if (route_info_opt) |*info| info.deinit(allocator);
+
+    registry.activateAccountByKey(allocator, runtime.codex_home, &reg, account_key) catch |err| {
+        if (has_vpn) {
+            if (prev_active_key) |prev| vpn.manager.finalizeSwitchTransition(allocator, runtime.codex_home, prev) catch {};
+        }
+        return err;
+    };
     try registry.saveRegistry(allocator, runtime.codex_home, &reg);
+
+    // Hermetic VPN isolation (Phase 2): open gateway for `account_key` immediately after auth.json
+    // is rewritten so `codext` daemon `reload-auth` can reach `/accounts/check` over the new VPN.
+    if (has_vpn) {
+        vpn.manager.finalizeSwitchTransition(allocator, runtime.codex_home, account_key) catch {};
+    }
 
     const label = try accountLabelForKeyAlloc(allocator, &reg, account_key);
     defer allocator.free(label);
@@ -583,16 +607,41 @@ fn runDaemonRound(worker: *DaemonWorker) void {
             else => "daemon coordination failed",
         };
         break :blk switch (outcome) {
-            .reloaded => "reloaded",
+            .not_running => blk2: {
+                if (vpn.manager.isIsolationEnabled(allocator, worker.codex_home)) {
+                    var reg = registry.loadRegistry(allocator, worker.codex_home) catch null;
+                    defer if (reg) |*r| r.deinit(allocator);
+                    if (reg) |*r| {
+                        if (r.active_account_key) |ak| {
+                            vpn.manager.finalizeSwitchTransition(allocator, worker.codex_home, ak) catch {};
+                        }
+                    }
+                }
+                break :blk2 null;
+            },
+            .reloaded, .restarted, .unsupported => blk2: {
+                if (vpn.manager.isIsolationEnabled(allocator, worker.codex_home)) {
+                    var reg = registry.loadRegistry(allocator, worker.codex_home) catch null;
+                    defer if (reg) |*r| r.deinit(allocator);
+                    if (reg) |*r| {
+                        if (r.active_account_key) |ak| {
+                            vpn.manager.finalizeSwitchTransition(allocator, worker.codex_home, ak) catch {};
+                        }
+                    }
+                }
+                break :blk2 switch (outcome) {
+                    .reloaded => "reloaded",
+                    .restarted => "restarted",
+                    .unsupported => "coordination unsupported on this platform",
+                    else => unreachable,
+                };
+            },
             .deferred => "reload deferred until the turn finishes",
-            .restarted => "restarted",
             .running => "may still use cached credentials",
             .unknown => "state unconfirmed",
             .reload_failed => "reload failed",
             .restart_failed => "restart failed",
             .timed_out => "restart timed out",
-            .unsupported => "coordination unsupported on this platform",
-            .not_running => null,
         };
     };
     const message = if (text) |value| allocator.dupe(u8, value) catch null else null;

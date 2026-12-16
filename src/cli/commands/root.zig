@@ -14,6 +14,8 @@ const login = @import("login.zig");
 const remove = @import("remove.zig");
 const reset = @import("reset.zig");
 const switch_account = @import("switch.zig");
+const vpn = @import("vpn.zig");
+const exec_cmd = @import("exec.zig");
 
 pub fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
     if (args.len < 2) return .{ .command = .{ .help = .top_level } };
@@ -57,6 +59,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !type
     if (std.mem.eql(u8, cmd, "__completeNoDesc")) return parseCompleteRequest(allocator, args[2..], false);
     if (std.mem.eql(u8, cmd, "config")) return config.parse(allocator, args[2..]);
     if (std.mem.eql(u8, cmd, "app")) return app.parse(allocator, args[2..]);
+    if (std.mem.eql(u8, cmd, "vpn")) return vpn.parse(allocator, args[2..]);
+    if (std.mem.eql(u8, cmd, "exec")) return exec_cmd.parse(allocator, args[2..]);
 
     return common.usageErrorResult(allocator, .top_level, "unknown command `{s}`.", .{cmd});
 }
@@ -71,6 +75,22 @@ pub fn freeParseResult(allocator: std.mem.Allocator, result: *types.ParseResult)
 
 fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
     switch (cmd.*) {
+        .login => |opts| {
+            if (opts.vpn_profile_id) |pid| allocator.free(pid);
+            if (opts.email) |e| allocator.free(e);
+            if (opts.password) |p| {
+                @memset(p, 0);
+                allocator.free(p);
+            }
+            if (opts.totp_secret) |s| {
+                @memset(s, 0);
+                allocator.free(s);
+            }
+            if (opts.creds_line) |c| {
+                @memset(c, 0);
+                allocator.free(c);
+            }
+        },
         .import_auth => |opts| common.freeImportOptions(allocator, opts.auth_path, opts.alias),
         .export_auth => |opts| {
             if (opts.dest_path) |path| allocator.free(path);
@@ -97,6 +117,52 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
         .complete_request => |opts| {
             common.freeOwnedStringList(allocator, opts.args);
             allocator.free(opts.args);
+        },
+        .vpn => |opts| switch (opts) {
+            .sync => |s| {
+                if (s.source_path) |p| allocator.free(p);
+                if (s.config_path) |p| allocator.free(p);
+            },
+            .bind => |b| {
+                allocator.free(b.selector);
+                if (b.profile_id) |p| allocator.free(p);
+            },
+            .check => |c| if (c.selector) |s| allocator.free(s),
+            .failover => |f| if (f.selector) |s| allocator.free(s),
+            .env => |e| if (e.selector) |s| allocator.free(s),
+            .accounts => |a| switch (a) {
+                .add => |add_opts| {
+                    allocator.free(add_opts.email);
+                    @memset(add_opts.password, 0);
+                    allocator.free(add_opts.password);
+                    @memset(add_opts.totp_secret, 0);
+                    allocator.free(add_opts.totp_secret);
+                    if (add_opts.raw_line) |r| {
+                        @memset(r, 0);
+                        allocator.free(r);
+                    }
+                    if (add_opts.profile_id) |p| allocator.free(p);
+                },
+                .import_batch => |imp| allocator.free(imp.path),
+                .login => |l| {
+                    if (l.selector) |s| allocator.free(s);
+                    if (l.creds_line) |c| {
+                        @memset(c, 0);
+                        allocator.free(c);
+                    }
+                },
+                .list => {},
+            },
+            .totp => |t| {
+                std.crypto.secureZero(u8, t.target);
+                allocator.free(t.target);
+            },
+            else => {},
+        },
+        .exec => |opts| {
+            if (opts.account_selector) |a| allocator.free(a);
+            common.freeOwnedStringList(allocator, opts.argv);
+            allocator.free(opts.argv);
         },
         else => {},
     }
@@ -143,5 +209,7 @@ fn helpTopicForName(name: []const u8) ?types.HelpTopic {
     if (std.mem.eql(u8, name, "completion")) return .completion;
     if (std.mem.eql(u8, name, "config")) return .config;
     if (std.mem.eql(u8, name, "app")) return .app;
+    if (std.mem.eql(u8, name, "vpn")) return .vpn;
+    if (std.mem.eql(u8, name, "exec")) return .exec;
     return null;
 }

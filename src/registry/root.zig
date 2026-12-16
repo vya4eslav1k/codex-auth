@@ -2,6 +2,7 @@ const std = @import("std");
 const app_runtime = @import("../core/runtime.zig");
 const builtin = @import("builtin");
 const me_api = @import("../api/me.zig");
+const vpn_manager = @import("../vpn/manager.zig");
 const account_api = @import("../api/account.zig");
 const common = @import("common.zig");
 const clean = @import("clean.zig");
@@ -138,7 +139,15 @@ pub fn autoImportActiveAuth(allocator: std.mem.Allocator, codex_home: []const u8
     defer info.deinit(allocator);
     if (info.auth_mode == .apikey) {
         const api_key = info.openai_api_key orelse return false;
-        var me = me_api.fetchMeForApiKey(allocator, api_key) catch |err| switch (err) {
+        var vpn_proxy = vpn_manager.ensureIsolatedProxyUrlForApiKeyAlloc(allocator, codex_home, api_key) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                std.log.warn("auth.json API key import blocked by VPN isolation: {s}", .{@errorName(err)});
+                return false;
+            },
+        };
+        defer if (vpn_proxy) |*vp| vp.deinit(allocator);
+        var me = me_api.fetchMeForApiKeyWithProxy(allocator, api_key, if (vpn_proxy) |vp| vp.proxy_url else null) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 std.log.warn("auth.json API key import skipped: {s}", .{@errorName(err)});
@@ -149,6 +158,12 @@ pub fn autoImportActiveAuth(allocator: std.mem.Allocator, codex_home: []const u8
 
         const record_key = try apiKeyAccountKeyAlloc(allocator, me.user_id, api_key);
         defer allocator.free(record_key);
+        if (vpn_proxy) |vp| {
+            if (vpn_manager.commitLoginProfileBinding(allocator, codex_home, record_key, vp.profile_id, false) catch null) |c_val| {
+                var c = c_val;
+                c.deinit(allocator);
+            }
+        }
 
         const dest = try accountAuthPath(allocator, codex_home, record_key);
         defer allocator.free(dest);

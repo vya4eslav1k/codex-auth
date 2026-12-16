@@ -5,6 +5,7 @@ const auth = @import("../auth/auth.zig");
 const cli = @import("../cli/root.zig");
 const registry = @import("../registry/root.zig");
 const targets = @import("targets.zig");
+const vpn = @import("../vpn/root.zig");
 
 const ForegroundUsageRefreshTarget = targets.ForegroundUsageRefreshTarget;
 
@@ -155,6 +156,9 @@ pub fn refreshAccountNamesForActiveAuthWithAccountApiEnabled(
 
     var info = (try loadActiveAuthInfoForAccountRefresh(allocator, codex_home)) orelse return false;
     defer info.deinit(allocator);
+    if (fetcher == defaultAccountFetcher and vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+        return try refreshAccountNamesForAuthInfoIsolated(allocator, codex_home, reg, &info);
+    }
     return try maybeRefreshAccountNamesForAuthInfoWithAccountApiEnabled(
         allocator,
         reg,
@@ -162,6 +166,52 @@ pub fn refreshAccountNamesForActiveAuthWithAccountApiEnabled(
         fetcher,
         account_api_enabled,
     );
+}
+
+pub fn refreshAccountNamesForAuthInfoIsolated(
+    allocator: std.mem.Allocator,
+    codex_home: []const u8,
+    reg: *registry.Registry,
+    info: *const auth.AuthInfo,
+) !bool {
+    const chatgpt_user_id = info.chatgpt_user_id orelse return false;
+    if (!shouldRefreshWorkspaceAccountNamesForUserScopeWithAccountApiEnabled(reg, chatgpt_user_id, reg.api.account)) return false;
+    const record_key = info.record_key orelse return false;
+
+    const proxy_url = (vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(allocator, codex_home, record_key, false) catch |err| {
+        std.log.warn("isolated account metadata refresh blocked: {s}", .{@errorName(err)});
+        return false;
+    }) orelse return false;
+    defer allocator.free(proxy_url);
+
+    return try refreshAccountNamesForAuthInfoWithProxy(allocator, reg, info, proxy_url);
+}
+
+pub fn refreshAccountNamesForAuthInfoWithProxy(
+    allocator: std.mem.Allocator,
+    reg: *registry.Registry,
+    info: *const auth.AuthInfo,
+    proxy_url: []const u8,
+) !bool {
+    const chatgpt_user_id = info.chatgpt_user_id orelse return false;
+    if (!shouldRefreshWorkspaceAccountNamesForUserScopeWithAccountApiEnabled(reg, chatgpt_user_id, reg.api.account)) return false;
+    const access_token = info.access_token orelse return false;
+    const chatgpt_account_id = info.chatgpt_account_id orelse return false;
+
+    const result = account_api.fetchAccountsForTokenDetailedWithProxy(
+        allocator,
+        account_api.default_account_endpoint,
+        access_token,
+        chatgpt_account_id,
+        proxy_url,
+    ) catch |err| {
+        std.log.warn("account metadata refresh skipped: {s}", .{@errorName(err)});
+        return false;
+    };
+    defer result.deinit(allocator);
+
+    const entries = result.entries orelse return false;
+    return try registry.applyAccountNamesForUser(allocator, reg, chatgpt_user_id, entries);
 }
 
 pub fn refreshAccountNamesAfterLogin(

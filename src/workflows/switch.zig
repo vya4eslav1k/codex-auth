@@ -7,6 +7,8 @@ const preflight = @import("preflight.zig");
 const query_mod = @import("query.zig");
 const results = @import("results.zig");
 const daemon = @import("codex_daemon.zig");
+const vpn = @import("../vpn/root.zig");
+const io_util = @import("../core/io_util.zig");
 
 const ensureLiveTty = preflight.ensureLiveTty;
 const resolveSwitchQueryLocally = query_mod.resolveSwitchQueryLocally;
@@ -245,13 +247,55 @@ fn activateSelection(
     account_key: []const u8,
     opts: cli.types.SwitchOptions,
 ) !void {
+    // Hermetic VPN isolation (Phase 1): verify & start the target account's static-IP VPN tunnel,
+    // pause Mode-2 gateway routing, and cut previous account's connections BEFORE writing auth.json.
+    var vpn_route: ?vpn.manager.ActiveRouteInfo = vpn.manager.prepareSwitchTransition(allocator, codex_home, account_key) catch |err| {
+        if (!opts.json) {
+            var stderr_io: io_util.Stderr = undefined;
+            stderr_io.init();
+            stderr_io.out().print("VPN isolation blocked switch to {s}: {s}\n", .{ account_key, @errorName(err) }) catch {};
+            stderr_io.out().flush() catch {};
+        }
+        return if (opts.json) printJsonWorkflowError(err) else err;
+    };
+    defer if (vpn_route) |*info| info.deinit(allocator);
+
+    const prev_active_key: ?[]u8 = if (reg.active_account_key) |ak| try allocator.dupe(u8, ak) else null;
+    defer if (prev_active_key) |k| allocator.free(k);
+
     registry.activateAccountByKey(allocator, codex_home, reg, account_key) catch |err| {
+        if (vpn_route != null) {
+            if (prev_active_key) |prev| vpn.manager.finalizeSwitchTransition(allocator, codex_home, prev) catch {};
+        }
         return if (opts.json) printJsonMutationError(err) else err;
     };
     registry.saveRegistry(allocator, codex_home, reg) catch |err| {
         return if (opts.json) printJsonMutationError(err) else err;
     };
-    if (!opts.json) try cli.output.printSwitchedAccount(allocator, reg, account_key);
+
+    // Hermetic VPN isolation (Phase 2): now that previous-account sockets have been severed (Phase 1)
+    // and auth.json atomically switched to `account_key`, open the Mode-2 gateway for `account_key`
+    // BEFORE `codext app-server daemon reload-auth` runs (because `account/reload` performs an HTTPS
+    // `/accounts/check` verification that requires the new account's verified VPN route).
+    // Both `gateway.zig` and `codext` strictly enforce `live_auth_identity == active_account_key`.
+    if (vpn_route != null) {
+        vpn.manager.finalizeSwitchTransition(allocator, codex_home, account_key) catch {};
+    }
+    if (!opts.json) {
+        try cli.output.printSwitchedAccount(allocator, reg, account_key);
+        if (vpn_route) |*info| {
+            var stdout_io: io_util.Stdout = undefined;
+            stdout_io.init();
+            const out = stdout_io.out();
+            try out.print("VPN: {s} ({s}) | gateway 127.0.0.1:{d}{s}\n", .{
+                if (info.remark.len > 0) info.remark else info.profile_id,
+                info.pinned_egress_ip,
+                info.gateway_port,
+                if (info.failover_triggered) " [failover applied]" else "",
+            });
+            try out.flush();
+        }
+    }
     var client = daemon.Client.init(allocator, codex_home) catch |err| {
         if (err == error.OutOfMemory) return err;
         // A missing executable is only absence when the control socket is

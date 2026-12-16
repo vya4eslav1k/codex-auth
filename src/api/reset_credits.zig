@@ -3,6 +3,8 @@ const app_runtime = @import("../core/runtime.zig");
 const registry = @import("../registry/root.zig");
 const auth = @import("../auth/auth.zig");
 const transport_mod = @import("transport.zig");
+const http_curl = @import("http_curl.zig");
+const vpn = @import("../vpn/root.zig");
 
 pub const default_reset_credits_consume_endpoint =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
@@ -147,13 +149,32 @@ pub fn consumeCreditForAccount(
     const body = try buildConsumeBodyAlloc(allocator, redeem_request_id, credit_id);
     defer allocator.free(body);
 
-    const http_result = transport.postJson(
-        allocator,
-        default_reset_credits_consume_endpoint,
-        access_token,
-        chatgpt_account_id,
-        body,
-    ) catch |err| return fail(allocator, @errorName(err));
+    const http_result = blk: {
+        // When VPN isolation is enabled on the production curl transport, strictly
+        // route the consume request through this account's verified bound VPN proxy (fail-closed).
+        const prod_curl = transport_mod.Transport.curl();
+        if (transport.vtable == prod_curl.vtable and vpn.manager.isIsolationEnabled(allocator, codex_home)) {
+            const proxy_url = (vpn.manager.ensureIsolatedProxyUrlForAccountAlloc(allocator, codex_home, account_key, false) catch |err|
+                return fail(allocator, @errorName(err))) orelse
+                return fail(allocator, "VpnRouteUnbound");
+            defer allocator.free(proxy_url);
+            break :blk http_curl.runCurlPostJsonCommandWithProxy(
+                allocator,
+                default_reset_credits_consume_endpoint,
+                access_token,
+                chatgpt_account_id,
+                body,
+                proxy_url,
+            ) catch |err| return fail(allocator, @errorName(err));
+        }
+        break :blk transport.postJson(
+            allocator,
+            default_reset_credits_consume_endpoint,
+            access_token,
+            chatgpt_account_id,
+            body,
+        ) catch |err| return fail(allocator, @errorName(err));
+    };
 
     const status_code = http_result.status_code;
     if (status_code == null or status_code.? < 200 or status_code.? >= 300) {

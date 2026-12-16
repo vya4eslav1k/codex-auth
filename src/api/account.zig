@@ -32,7 +32,17 @@ pub fn fetchAccountsForTokenDetailed(
     access_token: []const u8,
     account_id: []const u8,
 ) !FetchResult {
-    const http_result = try chatgpt_http.runGetJsonCommand(allocator, endpoint, access_token, account_id);
+    return fetchAccountsForTokenDetailedWithProxy(allocator, endpoint, access_token, account_id, null);
+}
+
+pub fn fetchAccountsForTokenDetailedWithProxy(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    access_token: []const u8,
+    account_id: []const u8,
+    explicit_proxy: ?[]const u8,
+) !FetchResult {
+    const http_result = try chatgpt_http.runGetJsonCommandWithProxy(allocator, endpoint, access_token, account_id, explicit_proxy);
     defer allocator.free(http_result.body);
     if (http_result.body.len == 0) {
         return .{

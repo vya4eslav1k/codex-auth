@@ -12,3 +12,9 @@ benchmark/*
 
 # Local release notes drafts (referenced via git tag -F)
 release-notes/
+
+# Local VPN session isolation configs and runtime state
+vpn-configs.local.json
+.codex-auth-vpn.local.json
+.codex-auth-vpn/
+
