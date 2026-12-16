@@ -20,6 +20,10 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
             @memset(s, 0);
             allocator.free(s);
         }
+        if (opts.creds_line) |c| {
+            @memset(c, 0);
+            allocator.free(c);
+        }
     };
 
     var i: usize = 0;
@@ -78,8 +82,30 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.Pa
             opts.totp_secret = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             continue;
         }
+        if (std.mem.eql(u8, arg, "--creds")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .login, "`--creds` requires a credential line.", .{});
+            if (opts.creds_line) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            opts.creds_line = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--terminal") or std.mem.eql(u8, arg, "-t")) {
+            opts.terminal = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-prompt")) {
+            opts.no_prompt = true;
+            continue;
+        }
         if (common.isHelpFlag(arg)) return common.usageErrorResult(allocator, .login, "`--help` must be used by itself for `login`.", .{});
         if (arg.len > 1 and std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .login, "unknown flag `{s}` for `login`.", .{arg});
+        if (opts.creds_line == null) {
+            opts.creds_line = try allocator.dupe(u8, arg);
+            continue;
+        }
         return common.usageErrorResult(allocator, .login, "unexpected argument `{s}` for `login`.", .{arg});
     }
     keep = true;

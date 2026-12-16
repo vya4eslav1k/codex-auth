@@ -16,9 +16,12 @@ pub const LoginOptions = struct {
     email: ?[]u8 = null,
     password: ?[]u8 = null,
     totp_secret: ?[]u8 = null,
+    creds_line: ?[]u8 = null,
     clean_browser: bool = false,
     no_clean_browser: bool = false,
     no_activate: bool = false,
+    terminal: bool = false,
+    no_prompt: bool = false,
 };
 pub const ImportSource = enum { standard, cpa };
 pub const ImportOptions = struct {
@@ -141,6 +144,7 @@ pub const VpnAccountsAddOptions = struct {
     email: []u8,
     password: []u8,
     totp_secret: []u8,
+    raw_line: ?[]u8 = null,
     profile_id: ?[]u8 = null,
 };
 pub const VpnAccountsImportOptions = struct {
@@ -148,6 +152,7 @@ pub const VpnAccountsImportOptions = struct {
 };
 pub const VpnAccountsLoginOptions = struct {
     selector: ?[]u8 = null,
+    creds_line: ?[]u8 = null,
     all: bool = false,
 };
 pub const VpnAccountsOptions = union(enum) {

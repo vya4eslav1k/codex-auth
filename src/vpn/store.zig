@@ -642,11 +642,9 @@ pub fn resolveStorePathAlloc(
         return pointed;
     }
 
-    if (cwdLooksLikeCodexAuthRepo() and pathExists(default_config_filename)) {
-        return app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), default_config_filename) catch
-            try allocator.dupe(u8, default_config_filename);
-    }
-
+    // Only default to repo-local `./vpn-configs.local.json` when explicitly initializing/writing
+    // a new VPN store (which immediately writes `<codex_home>/vpn-config-path`). Read-only lookups
+    // for isolated/unconfigured `codex_home` directories must NOT inherit CWD's store.
     if (for_write and cwdLooksLikeCodexAuthRepo()) {
         if (app_runtime.realPathFileAlloc(allocator, std.Io.Dir.cwd(), ".")) |cwd_real| {
             defer allocator.free(cwd_real);

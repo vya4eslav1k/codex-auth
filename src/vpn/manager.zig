@@ -186,36 +186,404 @@ pub fn parseBatchCredentialsAlloc(
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
 
-        const sep: u8 = detectLineDelimiter(line) orelse return error.InvalidBatchCredentialsFormat;
-        const first_sep = std.mem.findScalar(u8, line, sep) orelse return error.InvalidBatchCredentialsFormat;
-        const email = std.mem.trim(u8, line[0..first_sep], " \t\"'");
-        const rest = line[first_sep + 1 ..];
+        // Skip CSV header rows like `email,password,totp_secret` or `email|password|2fa`.
+        if (isHeaderRow(line)) continue;
 
-        // Support `email:password:otpauth://...` or `email:password:BASE32` by splitting on the NEXT delimiter only.
-        var password: []const u8 = "";
-        var secret: []const u8 = "";
-        if (std.mem.findScalar(u8, rest, sep)) |second_sep| {
-            password = std.mem.trim(u8, rest[0..second_sep], " \t\"'");
-            secret = std.mem.trim(u8, rest[second_sep + 1 ..], " \t\"'");
-        } else {
-            password = std.mem.trim(u8, rest, " \t\"'");
-        }
-
-        // Skip CSV header rows like `email,password,totp_secret`.
-        if (std.ascii.eqlIgnoreCase(email, "email") and std.ascii.eqlIgnoreCase(password, "password")) continue;
-        try appendValidatedCredential(allocator, &list, email, password, secret);
+        var parsed_cred = try parseFlexibleCredentialLineAlloc(allocator, line, true);
+        errdefer parsed_cred.deinit(allocator);
+        try list.append(allocator, parsed_cred);
     }
 
     return list;
 }
 
-fn detectLineDelimiter(line: []const u8) ?u8 {
-    if (std.mem.findScalar(u8, line, '\t') != null) return '\t';
-    if (std.mem.findScalar(u8, line, '|') != null) return '|';
-    if (std.mem.findScalar(u8, line, ';') != null) return ';';
-    if (std.mem.findScalar(u8, line, ',') != null) return ',';
-    if (std.mem.findScalar(u8, line, ':') != null) return ':';
+fn isHeaderRow(line: []const u8) bool {
+    var lower_buf: [256]u8 = undefined;
+    const n = @min(line.len, lower_buf.len);
+    for (line[0..n], 0..) |c, idx| lower_buf[idx] = std.ascii.toLower(c);
+    const lower = lower_buf[0..n];
+    return (std.mem.find(u8, lower, "email") != null and
+        (std.mem.find(u8, lower, "password") != null or std.mem.find(u8, lower, "pass") != null) and
+        std.mem.findScalar(u8, lower, '@') == null);
+}
+
+fn trimCredentialToken(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
+        s = std.mem.trim(u8, s[1 .. s.len - 1], " \t");
+    }
+    return s;
+}
+
+pub fn looksLikeEmail(tok: []const u8) bool {
+    if (tok.len < 5) return false;
+    if (startsWithIgnoreCase(tok, "otpauth://")) return false;
+    if (std.mem.findAny(u8, tok, " \t\r\n") != null) return false;
+    const at = std.mem.findScalar(u8, tok, '@') orelse return false;
+    if (at == 0 or at + 1 >= tok.len) return false;
+    if (std.mem.findScalar(u8, tok[at + 1 ..], '@') != null) return false;
+    const domain = tok[at + 1 ..];
+    const dot = std.mem.findScalar(u8, domain, '.') orelse return false;
+    if (dot == 0 or dot + 1 >= domain.len) return false;
+    return true;
+}
+
+fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn findOtpAuthStart(line: []const u8) ?usize {
+    if (line.len < 10) return null;
+    var i: usize = 0;
+    while (i + 10 <= line.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(line[i .. i + 10], "otpauth://")) return i;
+    }
     return null;
+}
+
+/// Returns:
+/// - `2` for strong TOTP match (`otpauth://...` or strict uppercase Base32 `[A-Z2-7=]` len >= 16)
+/// - `1` for weak/lowercase Base32 match (`[A-Za-z2-7=]` len >= 16, no `0/1/8/9`/symbols)
+/// - `0` if not a valid TOTP secret
+fn totpCandidateTier(allocator: std.mem.Allocator, tok: []const u8) u8 {
+    if (tok.len < 16) return 0;
+    if (startsWithIgnoreCase(tok, "otpauth://")) {
+        var cfg = totp_mod.parseSecretOrUriAlloc(allocator, tok) catch return 0;
+        cfg.deinit(allocator);
+        return 2;
+    }
+    var non_sep: usize = 0;
+    var has_lower = false;
+    var has_upper = false;
+    for (tok) |c| {
+        if (c == ' ' or c == '-') continue;
+        if (c == '=') {
+            non_sep += 1;
+            continue;
+        }
+        if (c >= 'A' and c <= 'Z') {
+            has_upper = true;
+            non_sep += 1;
+        } else if (c >= 'a' and c <= 'z') {
+            has_lower = true;
+            non_sep += 1;
+        } else if (c >= '2' and c <= '7') {
+            non_sep += 1;
+        } else {
+            return 0;
+        }
+    }
+    if (non_sep < 16 or non_sep > 128) return 0;
+    // Mixed-case Base32 strings are almost certainly passwords rather than TOTP keys.
+    if (has_upper and has_lower) return 0;
+    var cfg = totp_mod.parseSecretOrUriAlloc(allocator, tok) catch return 0;
+    cfg.deinit(allocator);
+    return if (!has_lower) 2 else 1;
+}
+
+const ClassifiedTokens = struct {
+    email: []const u8 = "",
+    password: []const u8 = "",
+    totp_secret: []const u8 = "",
+    totp_tier: u8 = 0,
+    score: u32 = 0,
+};
+
+fn classifyTokens(allocator: std.mem.Allocator, tokens: []const []const u8, require_email: bool) ?ClassifiedTokens {
+    if (tokens.len == 0 or tokens.len > 3) return null;
+
+    var email_idx: ?usize = null;
+    for (tokens, 0..) |tok, idx| {
+        if (looksLikeEmail(tok)) {
+            if (email_idx != null) return null; // ambiguous: two emails
+            email_idx = idx;
+        }
+    }
+
+    var totp_idx: ?usize = null;
+    var best_totp_tier: u8 = 0;
+    for (tokens, 0..) |tok, idx| {
+        if (email_idx != null and email_idx.? == idx) continue;
+        const tier = totpCandidateTier(allocator, tok);
+        if (tier > best_totp_tier) {
+            best_totp_tier = tier;
+            totp_idx = idx;
+        }
+    }
+
+    var pass_idx: ?usize = null;
+    for (tokens, 0..) |_, idx| {
+        if (email_idx != null and email_idx.? == idx) continue;
+        if (totp_idx != null and totp_idx.? == idx) continue;
+        if (pass_idx != null) {
+            // Two non-email, non-totp tokens means we had 3 tokens with no valid TOTP secret.
+            return null;
+        }
+        pass_idx = idx;
+    }
+
+    const email = if (email_idx) |i| tokens[i] else "";
+    const password = if (pass_idx) |i| tokens[i] else "";
+    const totp_secret = if (totp_idx) |i| tokens[i] else "";
+
+    if (require_email and email.len == 0) return null;
+    if (email.len == 0 and totp_secret.len == 0) return null;
+
+    var score: u32 = 0;
+    if (email.len > 0 and totp_secret.len > 0 and password.len > 0) {
+        score = if (best_totp_tier == 2) 220 else 180;
+    } else if (email.len > 0 and totp_secret.len > 0) {
+        score = if (best_totp_tier == 2) 150 else 120;
+    } else if (email.len > 0 and password.len > 0) {
+        score = 110;
+    } else if (password.len > 0 and totp_secret.len > 0) {
+        score = if (best_totp_tier == 2) 95 else 70;
+    } else if (totp_secret.len > 0) {
+        score = if (best_totp_tier == 2) 60 else 40;
+    } else if (email.len > 0) {
+        score = 50;
+    }
+
+    return .{
+        .email = email,
+        .password = password,
+        .totp_secret = totp_secret,
+        .totp_tier = best_totp_tier,
+        .score = score,
+    };
+}
+
+/// Classify 1..3 already-separated tokens into `(email, password, totp_secret)` regardless of order.
+pub fn classifyCredentialTokensAlloc(
+    allocator: std.mem.Allocator,
+    tokens: []const []const u8,
+    require_email: bool,
+) !AccountCredentialInput {
+    var trimmed_buf: [3][]const u8 = undefined;
+    var count: usize = 0;
+    for (tokens) |raw| {
+        const t = trimCredentialToken(raw);
+        if (t.len == 0) continue;
+        if (count >= 3) return error.InvalidBatchCredentialsFormat;
+        trimmed_buf[count] = t;
+        count += 1;
+    }
+    const res = classifyTokens(allocator, trimmed_buf[0..count], require_email) orelse
+        return error.InvalidBatchCredentialsFormat;
+    const email_dup = try allocator.dupe(u8, res.email);
+    errdefer allocator.free(email_dup);
+    const pass_dup = try allocator.dupe(u8, res.password);
+    errdefer allocator.free(pass_dup);
+    const totp_dup = try allocator.dupe(u8, res.totp_secret);
+    errdefer allocator.free(totp_dup);
+    return .{
+        .email = email_dup,
+        .password = pass_dup,
+        .totp_secret = totp_dup,
+    };
+}
+
+/// Parse a single credential line with ANY delimiter (`\t`, `|`, `;`, `,`, `:`, whitespace)
+/// and ANY field ordering (`email|pass|2fa`, `2fa:email:pass`, `pass;2fa;email`, etc.),
+/// including embedded `otpauth://totp/...` URIs.
+pub fn parseFlexibleCredentialLineAlloc(
+    allocator: std.mem.Allocator,
+    raw_line: []const u8,
+    require_email: bool,
+) !AccountCredentialInput {
+    const line = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (line.len == 0) return error.InvalidBatchCredentialsFormat;
+
+    // Special handling when an `otpauth://` URI is present anywhere in the line
+    // (because otpauth URIs contain `:`, `@`, `/`, `?`, `=`, `&`).
+    if (findOtpAuthStart(line)) |otp_start| {
+        var otp_end = otp_start;
+        while (otp_end < line.len) : (otp_end += 1) {
+            const c = line[otp_end];
+            if (c == '|' or c == ';' or c == ',' or c == '\t' or c == ' ' or c == '"' or c == '\'') break;
+        }
+        const otp_tok = trimCredentialToken(line[otp_start..otp_end]);
+        if (totpCandidateTier(allocator, otp_tok) > 0) {
+            const before = std.mem.trim(u8, line[0..otp_start], " \t|;,: \"'");
+            const after = std.mem.trim(u8, line[otp_end..], " \t|;,: \"'");
+            var rem_buf = std.ArrayList(u8).empty;
+            defer rem_buf.deinit(allocator);
+            if (before.len > 0) try rem_buf.appendSlice(allocator, before);
+            if (before.len > 0 and after.len > 0) try rem_buf.append(allocator, '\t');
+            if (after.len > 0) try rem_buf.appendSlice(allocator, after);
+            const rem = rem_buf.items;
+
+            if (rem.len == 0) {
+                return try classifyCredentialTokensAlloc(allocator, &.{otp_tok}, require_email);
+            }
+            // Try splitting remaining text into 1 or 2 tokens.
+            const delims = [_]u8{ '\t', '|', ';', ',', ':' };
+            var best_with_otp: ?ClassifiedTokens = null;
+            var best_with_otp_score: u32 = 0;
+            for (delims, 0..) |sep, d_idx| {
+                if (std.mem.findScalar(u8, rem, sep) == null) continue;
+                var parts: [3][]const u8 = undefined;
+                var p_count: usize = 0;
+                var it = std.mem.splitScalar(u8, rem, sep);
+                var overflow = false;
+                while (it.next()) |raw_p| {
+                    const p = trimCredentialToken(raw_p);
+                    if (p.len == 0) continue;
+                    if (p_count >= 2) {
+                        overflow = true;
+                        break;
+                    }
+                    parts[p_count] = p;
+                    p_count += 1;
+                }
+                if (overflow or p_count == 0) continue;
+                parts[p_count] = otp_tok;
+                p_count += 1;
+                if (classifyTokens(allocator, parts[0..p_count], require_email)) |cls| {
+                    const bonus: u32 = @intCast(20 - d_idx * 3);
+                    if (cls.score + bonus > best_with_otp_score) {
+                        best_with_otp = cls;
+                        best_with_otp_score = cls.score + bonus;
+                    }
+                }
+            }
+            // Also try whitespace split or single token on remainder.
+            {
+                var parts: [3][]const u8 = undefined;
+                var p_count: usize = 0;
+                var it = std.mem.tokenizeAny(u8, rem, " \t");
+                var overflow = false;
+                while (it.next()) |raw_p| {
+                    const p = trimCredentialToken(raw_p);
+                    if (p.len == 0) continue;
+                    if (p_count >= 2) {
+                        overflow = true;
+                        break;
+                    }
+                    parts[p_count] = p;
+                    p_count += 1;
+                }
+                if (!overflow and p_count > 0) {
+                    parts[p_count] = otp_tok;
+                    p_count += 1;
+                    if (classifyTokens(allocator, parts[0..p_count], require_email)) |cls| {
+                        if (cls.score + 1 > best_with_otp_score) {
+                            best_with_otp = cls;
+                            best_with_otp_score = cls.score + 1;
+                        }
+                    }
+                }
+            }
+            if (best_with_otp) |res| {
+                const email_dup = try allocator.dupe(u8, res.email);
+                errdefer allocator.free(email_dup);
+                const pass_dup = try allocator.dupe(u8, res.password);
+                errdefer allocator.free(pass_dup);
+                const totp_dup = try allocator.dupe(u8, res.totp_secret);
+                errdefer allocator.free(totp_dup);
+                return .{ .email = email_dup, .password = pass_dup, .totp_secret = totp_dup };
+            }
+        }
+    }
+
+    // Score each candidate delimiter and choose the cleanest unambiguous parse.
+    const CandidateDelim = struct { sep: u8, bonus: u32 };
+    const candidates = [_]CandidateDelim{
+        .{ .sep = '\t', .bonus = 15 },
+        .{ .sep = '|', .bonus = 14 },
+        .{ .sep = ';', .bonus = 8 },
+        .{ .sep = ',', .bonus = 5 },
+        .{ .sep = ':', .bonus = 4 },
+    };
+
+    var best: ?ClassifiedTokens = null;
+    var best_total: u32 = 0;
+
+    for (candidates) |cand| {
+        if (std.mem.findScalar(u8, line, cand.sep) == null) continue;
+        var parts: [3][]const u8 = undefined;
+        var p_count: usize = 0;
+        var overflow = false;
+        var it = std.mem.splitScalar(u8, line, cand.sep);
+        while (it.next()) |raw_p| {
+            const p = trimCredentialToken(raw_p);
+            if (p.len == 0) continue;
+            if (p_count >= 3) {
+                overflow = true;
+                break;
+            }
+            parts[p_count] = p;
+            p_count += 1;
+        }
+        if (overflow or p_count == 0) continue;
+        if (classifyTokens(allocator, parts[0..p_count], require_email)) |cls| {
+            const total = cls.score + cand.bonus;
+            if (total > best_total) {
+                best = cls;
+                best_total = total;
+            }
+        }
+    }
+
+    // Also try whitespace-separated tokens (e.g. `email password TOTP`).
+    {
+        var parts: [3][]const u8 = undefined;
+        var p_count: usize = 0;
+        var overflow = false;
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        while (it.next()) |raw_p| {
+            const p = trimCredentialToken(raw_p);
+            if (p.len == 0) continue;
+            if (p_count >= 3) {
+                overflow = true;
+                break;
+            }
+            parts[p_count] = p;
+            p_count += 1;
+        }
+        if (!overflow and p_count >= 1) {
+            if (classifyTokens(allocator, parts[0..p_count], require_email)) |cls| {
+                const total = cls.score + 1;
+                if (total > best_total) {
+                    best = cls;
+                    best_total = total;
+                }
+            }
+        }
+    }
+
+    // Also try the whole line as a single token (e.g. spaced Base32 secret `ABCD EFGH IJKL MNOP` or single email).
+    {
+        const single = trimCredentialToken(line);
+        if (classifyTokens(allocator, &.{single}, require_email)) |cls| {
+            if (cls.score > best_total) {
+                best = cls;
+                best_total = cls.score;
+            }
+        }
+    }
+
+    const res = best orelse return error.InvalidBatchCredentialsFormat;
+    const email_dup = try allocator.dupe(u8, res.email);
+    errdefer allocator.free(email_dup);
+    const pass_dup = try allocator.dupe(u8, res.password);
+    errdefer allocator.free(pass_dup);
+    const totp_dup = try allocator.dupe(u8, res.totp_secret);
+    errdefer allocator.free(totp_dup);
+    return .{
+        .email = email_dup,
+        .password = pass_dup,
+        .totp_secret = totp_dup,
+    };
+}
+
+/// Returns true if `raw` looks like a multi-field credential string rather than a plain selector/email/profile ID.
+pub fn looksLikeCredentialLine(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (startsWithIgnoreCase(trimmed, "otpauth://")) return true;
+    return std.mem.findAny(u8, trimmed, "|;,\t: ") != null;
 }
 
 fn jsonNonEmptyStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -270,6 +638,9 @@ pub fn upsertAccountCredentialsBatch(
     var store = (try store_mod.loadStoreIfExists(allocator, store_path)) orelse store_mod.VpnStore.initEmpty();
     defer store.deinit(allocator);
 
+    var reg = registry.loadRegistry(allocator, codex_home) catch null;
+    defer if (reg) |*r| r.deinit(allocator);
+
     var assigned: std.ArrayList(AssignedAccountProfile) = .empty;
     errdefer {
         for (assigned.items) |*a| a.deinit(allocator);
@@ -283,8 +654,18 @@ pub fn upsertAccountCredentialsBatch(
             cfg.deinit(allocator);
         }
 
-        // 1. Update existing profile if this email is already assigned to a profile.
+        const existing_account_key: ?[]const u8 = if (reg) |*r| blk: {
+            for (r.accounts.items) |*acc| {
+                if (std.ascii.eqlIgnoreCase(acc.email, inp.email)) break :blk acc.account_key;
+            }
+            break :blk null;
+        } else null;
+
+        // 1a. Update existing profile if this email is already assigned to a profile.
         if (store.findProfileByEmail(inp.email)) |existing| {
+            if (explicit_profile_id) |want_pid| {
+                if (!std.mem.eql(u8, existing.id, want_pid)) return error.VpnProfileAlreadyBound;
+            }
             const pid = try allocator.dupe(u8, existing.id);
             defer allocator.free(pid);
             try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
@@ -299,6 +680,28 @@ pub fn upsertAccountCredentialsBatch(
             continue;
         }
 
+        // 1b. If this email already belongs to a logged-in account with an active VPN binding,
+        // attach credentials directly to its already-bound profile (never allocate a second VPN).
+        if (existing_account_key) |ak| {
+            if (store.findBindingByAccountKeyConst(ak)) |bound| {
+                if (explicit_profile_id) |want_pid| {
+                    if (!std.mem.eql(u8, bound.profile_id, want_pid)) return error.VpnProfileAlreadyBound;
+                }
+                const pid = try allocator.dupe(u8, bound.profile_id);
+                defer allocator.free(pid);
+                try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
+                const prof = store.findProfileByIdConst(pid).?;
+                try assigned.append(allocator, .{
+                    .profile_id = try allocator.dupe(u8, prof.id),
+                    .email = try allocator.dupe(u8, inp.email),
+                    .pinned_egress_ip = try allocator.dupe(u8, prof.pinned_egress_ip),
+                    .remark = try allocator.dupe(u8, prof.remark),
+                    .updated_existing = true,
+                });
+                continue;
+            }
+        }
+
         // 2. If explicit profile ID was requested (single `accounts add --profile <id>`), validate and use it.
         if (explicit_profile_id) |pid| {
             const prof = store.findProfileByIdConst(pid) orelse return error.VpnProfileNotFound;
@@ -306,7 +709,7 @@ pub fn upsertAccountCredentialsBatch(
             if (prof.account_email != null and !std.ascii.eqlIgnoreCase(prof.account_email.?, inp.email)) {
                 return error.VpnProfileAlreadyBound;
             }
-            if (store.isProfileBoundToOther(pid, null)) return error.VpnProfileAlreadyBound;
+            if (store.isProfileBoundToOther(pid, existing_account_key)) return error.VpnProfileAlreadyBound;
             try store.setProfileCredentials(allocator, pid, inp.email, inp.password, inp.totp_secret);
             const updated = store.findProfileByIdConst(pid).?;
             try assigned.append(allocator, .{
@@ -970,10 +1373,16 @@ pub fn failoverAccountOnStore(
 /// the account key is known. Writes a timed reservation lock so concurrent logins
 /// never collide on the same IP. Call `commitLoginProfileBinding` or
 /// `releaseLoginProfileReservation` when done.
+///
+/// - If `explicit_profile_id` is set, that exact profile (by ID or saved email) MUST exist.
+/// - Else if `hint_email` is set, reuses any already-assigned or already-bound VPN profile
+///   for that email (preserving its static IP), or falls back to allocating a fresh profile
+///   (auto-replenishing from local Happ/Hiddify if needed).
 pub fn prepareLoginSessionProfile(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
     explicit_profile_id: ?[]const u8,
+    hint_email: ?[]const u8,
 ) !?ActiveRouteInfo {
     var lock = try store_mod.StoreLock.acquire(allocator, codex_home);
     defer lock.release();
@@ -986,10 +1395,33 @@ pub fn prepareLoginSessionProfile(
 
     const now_sec = std.Io.Timestamp.now(app_runtime.io(), .real).toSeconds();
 
+    var resolved_idx: ?usize = null;
     if (explicit_profile_id) |pid| {
-        const idx = loaded.store.findProfileIndexById(pid) orelse
+        resolved_idx = loaded.store.findProfileIndexById(pid) orelse
             loaded.store.findProfileIndexByEmail(pid) orelse
             return error.VpnProfileNotFound;
+    } else if (hint_email) |email| {
+        if (email.len > 0) {
+            if (loaded.store.findProfileIndexByEmail(email)) |idx| {
+                resolved_idx = idx;
+            } else {
+                var reg = registry.loadRegistry(allocator, codex_home) catch null;
+                defer if (reg) |*r| r.deinit(allocator);
+                if (reg) |*r| {
+                    for (r.accounts.items) |*acc| {
+                        if (std.ascii.eqlIgnoreCase(acc.email, email)) {
+                            if (loaded.store.findBindingByAccountKeyConst(acc.account_key)) |b| {
+                                resolved_idx = loaded.store.findProfileIndexById(b.profile_id);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (resolved_idx) |idx| {
         const prof = &loaded.store.profiles.items[idx];
         // Allow logging into a profile that is already assigned to this email (or unbound);
         // reject only if another active login reservation holds it.
@@ -1010,10 +1442,18 @@ pub fn prepareLoginSessionProfile(
         };
     }
 
+    var replenished = false;
     while (true) {
         var reserved = try collectActiveLoginReservationsAlloc(allocator, codex_home, &loaded.store, now_sec);
         defer reserved.deinit(allocator);
-        const idx = loaded.store.findBestAvailableProfileIndexExcludingSet(null, null, reserved.items) orelse break;
+        const idx = loaded.store.findBestAvailableProfileIndexExcludingSet(null, null, reserved.items) orelse {
+            if (!replenished) {
+                replenished = true;
+                tryReplenishReservePool(allocator, codex_home, &loaded.store);
+                continue;
+            }
+            break;
+        };
         const prof = &loaded.store.profiles.items[idx];
         tunnel_mod.ensureProfileTunnel(allocator, codex_home, prof, true, true) catch |err| switch (err) {
             error.VpnTunnelUnreachable, error.VpnIpMismatch => continue,

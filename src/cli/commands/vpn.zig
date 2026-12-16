@@ -269,8 +269,25 @@ fn parseAccountsAdd(allocator: std.mem.Allocator, args: []const [:0]const u8) !t
         pos_count += 1;
     }
 
-    if (pos_count < 2) {
-        return common.usageErrorResult(allocator, .vpn, "`vpn accounts add` requires `<email> <password> [<totp-secret>]`.", .{});
+    if (pos_count == 0) {
+        return common.usageErrorResult(allocator, .vpn, "`vpn accounts add` requires `<creds-line>` or `<email> <password> [<totp-secret>]`.", .{});
+    }
+    if (pos_count == 1) {
+        const raw_line = positionals[0].?;
+        const empty_e = try allocator.dupe(u8, "");
+        errdefer allocator.free(empty_e);
+        const empty_p = try allocator.dupe(u8, "");
+        errdefer allocator.free(empty_p);
+        const empty_t = try allocator.dupe(u8, "");
+        errdefer allocator.free(empty_t);
+        keep = true;
+        return .{ .command = .{ .vpn = .{ .accounts = .{ .add = .{
+            .email = empty_e,
+            .password = empty_p,
+            .totp_secret = empty_t,
+            .raw_line = raw_line,
+            .profile_id = profile_id,
+        } } } } };
     }
     const email = positionals[0].?;
     const password = positionals[1].?;
@@ -280,6 +297,7 @@ fn parseAccountsAdd(allocator: std.mem.Allocator, args: []const [:0]const u8) !t
         .email = email,
         .password = password,
         .totp_secret = totp_secret,
+        .raw_line = null,
         .profile_id = profile_id,
     } } } } };
 }
@@ -296,17 +314,33 @@ fn parseAccountsImport(allocator: std.mem.Allocator, args: []const [:0]const u8)
 
 fn parseAccountsLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) !types.ParseResult {
     var selector: ?[]u8 = null;
+    var creds_line: ?[]u8 = null;
     var all = false;
     var keep = false;
     defer if (!keep) {
         if (selector) |s| allocator.free(s);
+        if (creds_line) |c| {
+            @memset(c, 0);
+            allocator.free(c);
+        }
     };
 
-    for (args) |raw| {
-        const arg = std.mem.sliceTo(raw, 0);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = std.mem.sliceTo(args[i], 0);
         if (common.isHelpFlag(arg)) return .{ .command = .{ .help = .vpn } };
         if (std.mem.eql(u8, arg, "--all")) {
             all = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--creds")) {
+            i += 1;
+            if (i >= args.len) return common.usageErrorResult(allocator, .vpn, "`--creds` requires a credential line.", .{});
+            if (creds_line) |old| {
+                @memset(old, 0);
+                allocator.free(old);
+            }
+            creds_line = try allocator.dupe(u8, std.mem.sliceTo(args[i], 0));
             continue;
         }
         if (std.mem.startsWith(u8, arg, "-")) return common.usageErrorResult(allocator, .vpn, "unknown flag `{s}` for `vpn accounts login`.", .{arg});
@@ -314,10 +348,11 @@ fn parseAccountsLogin(allocator: std.mem.Allocator, args: []const [:0]const u8) 
         selector = try allocator.dupe(u8, arg);
     }
 
-    if (selector == null and !all) all = true;
+    if (selector == null and creds_line == null and !all) all = true;
     keep = true;
     return .{ .command = .{ .vpn = .{ .accounts = .{ .login = .{
         .selector = selector,
+        .creds_line = creds_line,
         .all = all,
     } } } } };
 }

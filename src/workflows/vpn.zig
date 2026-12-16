@@ -428,11 +428,28 @@ fn handleAccounts(allocator: std.mem.Allocator, codex_home: []const u8, opts: cl
 }
 
 fn handleAccountsAdd(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsAddOptions) !void {
-    var input = [_]vpn.manager.AccountCredentialInput{.{
-        .email = opts.email,
-        .password = opts.password,
-        .totp_secret = opts.totp_secret,
-    }};
+    var parsed: vpn.manager.AccountCredentialInput = if (opts.raw_line) |raw|
+        try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, raw, true)
+    else blk: {
+        var toks: [3][]const u8 = undefined;
+        var count: usize = 0;
+        if (opts.email.len > 0) {
+            toks[count] = opts.email;
+            count += 1;
+        }
+        if (opts.password.len > 0) {
+            toks[count] = opts.password;
+            count += 1;
+        }
+        if (opts.totp_secret.len > 0) {
+            toks[count] = opts.totp_secret;
+            count += 1;
+        }
+        break :blk try vpn.manager.classifyCredentialTokensAlloc(allocator, toks[0..count], true);
+    };
+    defer parsed.deinit(allocator);
+
+    var input = [_]vpn.manager.AccountCredentialInput{parsed};
     var assigned = try vpn.manager.upsertAccountCredentialsBatch(allocator, codex_home, &input, opts.profile_id);
     defer {
         for (assigned.items) |*a| a.deinit(allocator);
@@ -448,7 +465,7 @@ fn handleAccountsAdd(allocator: std.mem.Allocator, codex_home: []const u8, opts:
             a.email,
             a.profile_id,
             a.pinned_egress_ip,
-            if (opts.totp_secret.len > 0) "configured" else "none",
+            if (parsed.totp_secret.len > 0) "configured" else "none",
         });
     }
     try out.flush();
@@ -552,11 +569,12 @@ fn shellQuoteSingleAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 
 /// Launch a dedicated Terminal window on macOS for one profile's login flow.
 /// Uses a private 0700 `.command` launcher script so NO passwords/secrets ever appear in `argv`,
 /// and avoids macOS TCC AppleEvents prompts.
-fn launchLoginTerminalForProfile(
+pub fn launchLoginTerminalForProfile(
     allocator: std.mem.Allocator,
     codex_home: []const u8,
     self_exe: []const u8,
     profile_id: []const u8,
+    no_activate: bool,
 ) !void {
     if (comptime builtin.target.os.tag != .macos) {
         return error.MacAppPlatformRequiresMacOS;
@@ -591,7 +609,11 @@ fn launchLoginTerminalForProfile(
         try script.print(allocator, "export {s}={s}\n", .{ vpn.store.config_path_env, cfg_val });
     }
     try script.print(allocator, "printf '\\033]0;codex-auth login (%s)\\007' {s}\n", .{q_pid});
-    try script.print(allocator, "{s} login --vpn {s} --no-activate\n", .{ q_exe, q_pid });
+    if (no_activate) {
+        try script.print(allocator, "{s} login --vpn {s} --no-activate\n", .{ q_exe, q_pid });
+    } else {
+        try script.print(allocator, "{s} login --vpn {s}\n", .{ q_exe, q_pid });
+    }
     try script.appendSlice(allocator, "code=$?\n");
     try script.appendSlice(allocator, "echo \"\"\n");
     try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
@@ -620,7 +642,150 @@ fn launchLoginTerminalForProfile(
     _ = try child.wait(app_runtime.io());
 }
 
+/// Launch a dedicated Terminal window on macOS for an interactive or ad-hoc login.
+/// Optional credentials are written to a 0600 one-shot temp file (deleted immediately on read)
+/// so secrets never appear in `argv` or shell history.
+pub fn launchLoginTerminalAdHoc(
+    allocator: std.mem.Allocator,
+    codex_home: []const u8,
+    self_exe: []const u8,
+    profile_id: ?[]const u8,
+    no_activate: bool,
+    creds_line: ?[]const u8,
+) !void {
+    if (comptime builtin.target.os.tag != .macos) {
+        return error.MacAppPlatformRequiresMacOS;
+    }
+
+    const runtime_dir = try vpn.store.runtimeDirAlloc(allocator, codex_home);
+    defer allocator.free(runtime_dir);
+    try registry.ensurePrivateDir(runtime_dir);
+
+    const uniq = try vpn.browser_login.generateUniqueDirNameAlloc(allocator, "term");
+    defer allocator.free(uniq);
+
+    var creds_file_path: ?[]u8 = null;
+    defer if (creds_file_path) |p| allocator.free(p);
+    if (creds_line) |raw| {
+        if (raw.len > 0) {
+            const fname = try allocator.print("{s}.creds", .{uniq});
+            defer allocator.free(fname);
+            creds_file_path = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, fname });
+            try vpn.store.writePrivateAtomicFile(allocator, creds_file_path.?, raw);
+        }
+    }
+
+    const script_name = try allocator.print("login-{s}.command", .{uniq});
+    defer allocator.free(script_name);
+    const script_path = try std.Io.Dir.path.join(allocator, &.{ runtime_dir, script_name });
+    defer allocator.free(script_path);
+
+    const q_home = try shellQuoteSingleAlloc(allocator, codex_home);
+    defer allocator.free(q_home);
+    const q_exe = try shellQuoteSingleAlloc(allocator, self_exe);
+    defer allocator.free(q_exe);
+
+    const env_cfg = try registry.getNonEmptyEnvVarOwned(allocator, vpn.store.config_path_env);
+    defer if (env_cfg) |v| allocator.free(v);
+    const q_cfg = if (env_cfg) |v| try shellQuoteSingleAlloc(allocator, v) else null;
+    defer if (q_cfg) |v| allocator.free(v);
+
+    var script = std.ArrayList(u8).empty;
+    defer script.deinit(allocator);
+    try script.appendSlice(allocator, "#!/bin/sh\n");
+    try script.print(allocator, "export CODEX_HOME={s}\n", .{q_home});
+    if (q_cfg) |cfg_val| {
+        try script.print(allocator, "export {s}={s}\n", .{ vpn.store.config_path_env, cfg_val });
+    }
+    if (creds_file_path) |cf| {
+        const q_cf = try shellQuoteSingleAlloc(allocator, cf);
+        defer allocator.free(q_cf);
+        try script.print(allocator, "export CODEX_AUTH_LOGIN_CREDS_FILE={s}\n", .{q_cf});
+    }
+    try script.appendSlice(allocator, "printf '\\033]0;codex-auth login\\007'\n");
+    try script.print(allocator, "{s} login", .{q_exe});
+    if (profile_id) |pid| {
+        const q_pid = try shellQuoteSingleAlloc(allocator, pid);
+        defer allocator.free(q_pid);
+        try script.print(allocator, " --vpn {s}", .{q_pid});
+    }
+    if (no_activate) {
+        try script.appendSlice(allocator, " --no-activate");
+    }
+    try script.appendSlice(allocator, "\n");
+    try script.appendSlice(allocator, "code=$?\n");
+    try script.appendSlice(allocator, "rm -f \"$0\" \"${CODEX_AUTH_LOGIN_CREDS_FILE:-}\"\n");
+    try script.appendSlice(allocator, "echo \"\"\n");
+    try script.appendSlice(allocator, "if [ \"$code\" -eq 0 ]; then\n");
+    try script.appendSlice(allocator, "  echo \"Login finished successfully. You can close this window.\"\n");
+    try script.appendSlice(allocator, "else\n");
+    try script.appendSlice(allocator, "  echo \"Login exited with code $code. Press Enter to close...\"\n");
+    try script.appendSlice(allocator, "  read _\n");
+    try script.appendSlice(allocator, "fi\n");
+
+    try vpn.store.writePrivateAtomicFile(allocator, script_path, script.items);
+    const chmod_z = try allocator.allocSentinel(u8, script_path.len, 0);
+    defer allocator.free(chmod_z);
+    @memcpy(chmod_z, script_path);
+    _ = std.c.chmod(chmod_z.ptr, 0o700);
+
+    const terminal_app = (try registry.getNonEmptyEnvVarOwned(allocator, "CODEX_AUTH_TERMINAL_APP")) orelse
+        try allocator.dupe(u8, "Terminal");
+    defer allocator.free(terminal_app);
+
+    var child = try std.process.spawn(app_runtime.io(), .{
+        .argv = &.{ "/usr/bin/open", "-a", terminal_app, script_path },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    _ = try child.wait(app_runtime.io());
+}
+
 fn handleAccountsLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.VpnAccountsLoginOptions) !void {
+    const raw_creds: ?[]const u8 = opts.creds_line orelse blk: {
+        if (opts.selector) |sel| {
+            if (vpn.manager.looksLikeCredentialLine(sel)) break :blk sel;
+        }
+        break :blk null;
+    };
+
+    if (raw_creds) |raw| {
+        var parsed = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, raw, false);
+        defer parsed.deinit(allocator);
+
+        const self_exe = try std.process.executablePathAlloc(app_runtime.io(), allocator);
+        defer allocator.free(self_exe);
+
+        var stdout: io_util.Stdout = undefined;
+        stdout.init();
+        const out = stdout.out();
+
+        if (parsed.email.len > 0) {
+            var input = [_]vpn.manager.AccountCredentialInput{parsed};
+            var assigned = try vpn.manager.upsertAccountCredentialsBatch(allocator, codex_home, &input, null);
+            defer {
+                for (assigned.items) |*a| a.deinit(allocator);
+                assigned.deinit(allocator);
+            }
+            const a = &assigned.items[0];
+            try launchLoginTerminalForProfile(allocator, codex_home, self_exe, a.profile_id, true);
+            try out.print("Opened terminal: {s} -> {s} (pinned IP {s}) | 2FA: {s}\n", .{
+                a.email,
+                a.profile_id,
+                a.pinned_egress_ip,
+                if (parsed.totp_secret.len > 0) "configured" else "none",
+            });
+            try out.flush();
+            return;
+        }
+
+        try launchLoginTerminalAdHoc(allocator, codex_home, self_exe, null, true, raw);
+        try out.writeAll("Opened isolated login terminal window with provided credentials.\n");
+        try out.flush();
+        return;
+    }
+
     var loaded = (try vpn.store.loadStoreForCodexHome(allocator, codex_home)) orelse return error.VpnNotConfigured;
     defer allocator.free(loaded.path);
     defer loaded.store.deinit(allocator);
@@ -662,7 +827,7 @@ fn handleAccountsLogin(allocator: std.mem.Allocator, codex_home: []const u8, opt
     const out = stdout.out();
     try out.print("Launching {d} isolated login terminal window(s)...\n", .{targets.items.len});
     for (targets.items) |t| {
-        try launchLoginTerminalForProfile(allocator, codex_home, self_exe, t.profile_id);
+        try launchLoginTerminalForProfile(allocator, codex_home, self_exe, t.profile_id, true);
         try out.print("  Opened terminal: {s} -> {s} (pinned IP {s})\n", .{ t.email, t.profile_id, t.pinned_ip });
         // Slight stagger so Terminal.app creates cleanly separated windows.
         std.Io.sleep(app_runtime.io(), .fromMilliseconds(250), .awake) catch {};

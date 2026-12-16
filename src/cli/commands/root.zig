@@ -86,6 +86,10 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
                 @memset(s, 0);
                 allocator.free(s);
             }
+            if (opts.creds_line) |c| {
+                @memset(c, 0);
+                allocator.free(c);
+            }
         },
         .import_auth => |opts| common.freeImportOptions(allocator, opts.auth_path, opts.alias),
         .export_auth => |opts| {
@@ -133,10 +137,20 @@ fn freeCommand(allocator: std.mem.Allocator, cmd: *types.Command) void {
                     allocator.free(add_opts.password);
                     @memset(add_opts.totp_secret, 0);
                     allocator.free(add_opts.totp_secret);
+                    if (add_opts.raw_line) |r| {
+                        @memset(r, 0);
+                        allocator.free(r);
+                    }
                     if (add_opts.profile_id) |p| allocator.free(p);
                 },
                 .import_batch => |imp| allocator.free(imp.path),
-                .login => |l| if (l.selector) |s| allocator.free(s),
+                .login => |l| {
+                    if (l.selector) |s| allocator.free(s);
+                    if (l.creds_line) |c| {
+                        @memset(c, 0);
+                        allocator.free(c);
+                    }
+                },
                 .list => {},
             },
             .totp => |t| allocator.free(t.target),

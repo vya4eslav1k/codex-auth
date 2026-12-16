@@ -6,6 +6,7 @@ const me_api = @import("../api/me.zig");
 const account_names = @import("account_names.zig");
 const app_runtime = @import("../core/runtime.zig");
 const vpn = @import("../vpn/root.zig");
+const vpn_workflow = @import("vpn.zig");
 const io_util = @import("../core/io_util.zig");
 
 const defaultAccountFetcher = account_names.defaultAccountFetcher;
@@ -17,11 +18,216 @@ fn loginScratchCodexHomeAlloc(allocator: std.mem.Allocator, codex_home: []const 
     return try std.Io.Dir.path.join(allocator, &[_][]const u8{ codex_home, "accounts", name });
 }
 
+fn readLineFromStdinAlloc(allocator: std.mem.Allocator, max_bytes: usize) !?[]u8 {
+    const stdin = std.Io.File.stdin();
+    var line = std.ArrayList(u8).empty;
+    errdefer {
+        @memset(line.items, 0);
+        line.deinit(allocator);
+    }
+
+    var byte_buf: [1]u8 = undefined;
+    var saw_any = false;
+    while (line.items.len < max_bytes) {
+        var buffers = [_][]u8{&byte_buf};
+        const n = stdin.readStreaming(app_runtime.io(), &buffers) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            else => return err,
+        };
+        if (n == 0) {
+            if (!saw_any) return null;
+            break;
+        }
+        saw_any = true;
+        if (byte_buf[0] == '\n') break;
+        try line.append(allocator, byte_buf[0]);
+    }
+    return try line.toOwnedSlice(allocator);
+}
+
+fn consumeOneShotCredsFileAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    const path = (registry.getNonEmptyEnvVarOwned(allocator, "CODEX_AUTH_LOGIN_CREDS_FILE") catch return null) orelse return null;
+    defer allocator.free(path);
+    defer std.Io.Dir.cwd().deleteFile(app_runtime.io(), path) catch {};
+
+    var file = std.Io.Dir.cwd().openFile(app_runtime.io(), path, .{}) catch return null;
+    defer file.close(app_runtime.io());
+    return registry.readFileAlloc(file, allocator, 16 * 1024) catch null;
+}
+
+fn profileAlreadyHasSavedCreds(allocator: std.mem.Allocator, codex_home: []const u8, profile_id_or_email: []const u8) bool {
+    var loaded = (vpn.store.loadStoreForCodexHome(allocator, codex_home) catch return false) orelse return false;
+    defer allocator.free(loaded.path);
+    defer loaded.store.deinit(allocator);
+    const prof = loaded.store.findProfileByIdConst(profile_id_or_email) orelse
+        loaded.store.findProfileByEmailConst(profile_id_or_email) orelse return false;
+    return (prof.account_email != null and prof.account_email.?.len > 0) or
+        (prof.totp_secret != null and prof.totp_secret.?.len > 0);
+}
+
+fn freeSecretOpt(allocator: std.mem.Allocator, opt: *?[]u8) void {
+    if (opt.*) |v| {
+        @memset(v, 0);
+        allocator.free(v);
+        opt.* = null;
+    }
+}
+
 pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: cli.types.LoginOptions) !void {
-    if (opts.totp_secret) |sec| {
+    var resolved_email: ?[]u8 = null;
+    defer if (resolved_email) |e| allocator.free(e);
+    var resolved_password: ?[]u8 = null;
+    defer freeSecretOpt(allocator, &resolved_password);
+    var resolved_totp: ?[]u8 = null;
+    defer freeSecretOpt(allocator, &resolved_totp);
+
+    // 1. Load optional one-shot credentials file (used when launched via `--terminal` without saved email).
+    const file_creds = consumeOneShotCredsFileAlloc(allocator);
+    defer if (file_creds) |c| {
+        @memset(c, 0);
+        allocator.free(c);
+    };
+
+    const raw_creds_source: ?[]const u8 = opts.creds_line orelse file_creds;
+    if (raw_creds_source) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            var parsed = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, trimmed, false);
+            defer parsed.deinit(allocator);
+            if (parsed.email.len > 0) resolved_email = try allocator.dupe(u8, parsed.email);
+            if (parsed.password.len > 0) resolved_password = try allocator.dupe(u8, parsed.password);
+            if (parsed.totp_secret.len > 0) resolved_totp = try allocator.dupe(u8, parsed.totp_secret);
+        }
+    }
+
+    // 2. Explicit flags override parsed credentials if supplied.
+    if (opts.email) |e| {
+        if (resolved_email) |old| allocator.free(old);
+        resolved_email = try allocator.dupe(u8, e);
+    }
+    if (opts.password) |p| {
+        freeSecretOpt(allocator, &resolved_password);
+        resolved_password = try allocator.dupe(u8, p);
+    }
+    if (opts.totp_secret) |s| {
+        freeSecretOpt(allocator, &resolved_totp);
+        resolved_totp = try allocator.dupe(u8, s);
+    }
+
+    if (resolved_totp) |sec| {
         if (sec.len > 0) {
             var cfg = try vpn.totp.parseSecretOrUriAlloc(allocator, sec);
             cfg.deinit(allocator);
+        }
+    }
+
+    // 3. `--terminal` mode: open a dedicated macOS Terminal window and exit immediately.
+    if (opts.terminal) {
+        const self_exe = try std.process.executablePathAlloc(app_runtime.io(), allocator);
+        defer allocator.free(self_exe);
+
+        var stdout: io_util.Stdout = undefined;
+        stdout.init();
+        const out = stdout.out();
+
+        if (resolved_email) |em| {
+            var inp = [_]vpn.manager.AccountCredentialInput{.{
+                .email = em,
+                .password = resolved_password orelse "",
+                .totp_secret = resolved_totp orelse "",
+            }};
+            var assigned = try vpn.manager.upsertAccountCredentialsBatch(allocator, codex_home, &inp, opts.vpn_profile_id);
+            defer {
+                for (assigned.items) |*a| a.deinit(allocator);
+                assigned.deinit(allocator);
+            }
+            const a = &assigned.items[0];
+            try vpn_workflow.launchLoginTerminalForProfile(allocator, codex_home, self_exe, a.profile_id, opts.no_activate);
+            try out.print("Opened terminal: {s} -> {s} (pinned IP {s}) | 2FA: {s}\n", .{
+                a.email,
+                a.profile_id,
+                a.pinned_egress_ip,
+                if (resolved_totp != null and resolved_totp.?.len > 0) "configured" else "none",
+            });
+            try out.flush();
+            return;
+        }
+
+        if (opts.vpn_profile_id) |pid| {
+            if (resolved_password == null and resolved_totp == null) {
+                try vpn_workflow.launchLoginTerminalForProfile(allocator, codex_home, self_exe, pid, opts.no_activate);
+                try out.print("Opened terminal for VPN profile {s}.\n", .{pid});
+                try out.flush();
+                return;
+            }
+        }
+
+        var adhoc_payload: ?[]u8 = null;
+        defer freeSecretOpt(allocator, &adhoc_payload);
+        if (raw_creds_source) |raw| {
+            adhoc_payload = try allocator.dupe(u8, raw);
+        } else if (resolved_password != null or resolved_totp != null) {
+            adhoc_payload = try allocator.print("{s} | {s}", .{
+                resolved_password orelse "",
+                resolved_totp orelse "",
+            });
+        }
+        try vpn_workflow.launchLoginTerminalAdHoc(
+            allocator,
+            codex_home,
+            self_exe,
+            opts.vpn_profile_id,
+            opts.no_activate,
+            adhoc_payload,
+        );
+        try out.writeAll("Opened isolated login terminal window.\n");
+        try out.flush();
+        return;
+    }
+
+    // 4. Interactive terminal prompt when running directly in a TTY with no credentials supplied yet.
+    const has_any_cli_creds = resolved_email != null or resolved_password != null or resolved_totp != null;
+    const stdin_is_tty = std.Io.File.stdin().isTty(app_runtime.io()) catch false;
+    const skip_prompt_for_saved_vpn = if (opts.vpn_profile_id) |pid|
+        profileAlreadyHasSavedCreds(allocator, codex_home, pid)
+    else
+        false;
+
+    if (!has_any_cli_creds and !opts.device_auth and !opts.no_prompt and !skip_prompt_for_saved_vpn and stdin_is_tty) {
+        var stderr_io: io_util.Stderr = undefined;
+        stderr_io.init();
+        const err_out = stderr_io.out();
+        try err_out.writeAll("Paste account creds (any order / delimiter: email, password, 2FA) or press Enter to skip:\n");
+        while (true) {
+            try err_out.writeAll("> ");
+            try err_out.flush();
+            const maybe_line = try readLineFromStdinAlloc(allocator, 4096);
+            if (maybe_line == null) break;
+            const line_owned = maybe_line.?;
+            defer {
+                @memset(line_owned, 0);
+                allocator.free(line_owned);
+            }
+            const trimmed = std.mem.trim(u8, line_owned, " \t\r\n");
+            if (trimmed.len == 0) break;
+
+            var parsed = vpn.manager.parseFlexibleCredentialLineAlloc(allocator, trimmed, false) catch {
+                try err_out.writeAll("Could not recognize email or 2FA secret in that line. Paste again (or press Enter to skip):\n");
+                continue;
+            };
+            defer parsed.deinit(allocator);
+
+            if (parsed.email.len > 0) resolved_email = try allocator.dupe(u8, parsed.email);
+            if (parsed.password.len > 0) resolved_password = try allocator.dupe(u8, parsed.password);
+            if (parsed.totp_secret.len > 0) resolved_totp = try allocator.dupe(u8, parsed.totp_secret);
+
+            try err_out.print("  Parsed: email={s} | password={s} | 2FA={s}\n", .{
+                if (resolved_email) |e| e else "-",
+                if (resolved_password != null and resolved_password.?.len > 0) "yes" else "no",
+                if (resolved_totp != null and resolved_totp.?.len > 0) "yes" else "no",
+            });
+            try err_out.flush();
+            break;
         }
     }
 
@@ -32,9 +238,14 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
     try registry.ensurePrivateDir(login_codex_home);
 
     // Reserve a dedicated, verified static-IP VPN profile when VPN isolation is enabled.
-    // Lookup by explicit `--vpn <profile_id|email>` or `--email <email>` if provided.
-    const profile_lookup: ?[]const u8 = opts.vpn_profile_id orelse opts.email;
-    var reserved_vpn = try vpn.manager.prepareLoginSessionProfile(allocator, codex_home, profile_lookup);
+    // Reuses existing profile if `opts.vpn_profile_id` or `resolved_email` already has one,
+    // or allocates a fresh verified static-IP VPN profile automatically.
+    var reserved_vpn = try vpn.manager.prepareLoginSessionProfile(
+        allocator,
+        codex_home,
+        opts.vpn_profile_id,
+        resolved_email,
+    );
     var reservation_committed = false;
     defer {
         if (reserved_vpn) |*info| {
@@ -50,9 +261,9 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
 
     const hints: vpn.browser_login.LoginDisplayHints = .{
         .profile_id = if (reserved_vpn) |*info| info.profile_id else null,
-        .email = opts.email orelse (if (reserved_vpn) |*info| info.account_email else null),
-        .password = opts.password orelse (if (reserved_vpn) |*info| info.account_password else null),
-        .totp_secret = opts.totp_secret orelse (if (reserved_vpn) |*info| info.totp_secret else null),
+        .email = resolved_email orelse (if (reserved_vpn) |*info| info.account_email else null),
+        .password = resolved_password orelse (if (reserved_vpn) |*info| info.account_password else null),
+        .totp_secret = resolved_totp orelse (if (reserved_vpn) |*info| info.totp_secret else null),
     };
 
     // Use fresh cache-free browser window OAuth flow whenever VPN isolation is active
@@ -118,8 +329,8 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
         if (reserved_vpn) |*vpn_info| {
             try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id);
             reservation_committed = true;
-            if (opts.email != null or opts.password != null or opts.totp_secret != null) {
-                persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, opts.email, opts.password, opts.totp_secret);
+            if (resolved_email != null or resolved_password != null or resolved_totp != null) {
+                persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, resolved_email, resolved_password, resolved_totp);
             }
         }
         if (should_activate) {
@@ -164,8 +375,8 @@ pub fn handleLogin(allocator: std.mem.Allocator, codex_home: []const u8, opts: c
     if (reserved_vpn) |*vpn_info| {
         try vpn.manager.commitLoginProfileBinding(allocator, codex_home, record_key, vpn_info.profile_id);
         reservation_committed = true;
-        if (opts.email != null or opts.password != null or opts.totp_secret != null) {
-            persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, opts.email orelse email, opts.password, opts.totp_secret);
+        if (resolved_email != null or resolved_password != null or resolved_totp != null) {
+            persistAdHocProfileCredentials(allocator, codex_home, vpn_info.profile_id, resolved_email orelse email, resolved_password, resolved_totp);
         }
     }
     if (should_activate) {

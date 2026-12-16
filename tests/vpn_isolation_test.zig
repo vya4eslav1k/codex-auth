@@ -814,4 +814,87 @@ test "CLI parser supports vpn accounts, vpn totp, and login 2FA flags without le
     const bad_login = [_][:0]const u8{ "codex-auth", "login", "--email", "a@b.com", "--password", "pw", "--totp", "JBSWY3DPEHPK3PXP", "--bad" };
     var r_bl = try cli.commands.parseArgs(allocator, &bad_login);
     cli.commands.freeParseResult(allocator, &r_bl);
+
+    // Flexible --creds, --terminal, and single-arg add/login leak checks.
+    const add_raw = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "add", "u@ex.com | %RGy#3e | RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB" };
+    var r_ar = try cli.commands.parseArgs(allocator, &add_raw);
+    cli.commands.freeParseResult(allocator, &r_ar);
+
+    const log_creds = [_][:0]const u8{ "codex-auth", "vpn", "accounts", "login", "--creds", "u@ex.com | pw | RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB" };
+    var r_lc = try cli.commands.parseArgs(allocator, &log_creds);
+    cli.commands.freeParseResult(allocator, &r_lc);
+
+    const login_term = [_][:0]const u8{ "codex-auth", "login", "--terminal", "--creds", "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB;pw;u@ex.com", "--no-prompt" };
+    var r_lt = try cli.commands.parseArgs(allocator, &login_term);
+    cli.commands.freeParseResult(allocator, &r_lt);
+
+    const login_pos = [_][:0]const u8{ "codex-auth", "login", "u@ex.com | pw | RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB" };
+    var r_lp = try cli.commands.parseArgs(allocator, &login_pos);
+    cli.commands.freeParseResult(allocator, &r_lp);
+}
+
+test "Flexible credential parser handles arbitrary delimiters and field orderings" {
+    const allocator = std.testing.allocator;
+
+    const Case = struct {
+        line: []const u8,
+        want_email: []const u8,
+        want_pass: []const u8,
+        want_totp: []const u8,
+        require_email: bool = true,
+    };
+
+    const cases = [_]Case{
+        .{
+            .line = "police_jacuzzi9a@icloud.com | %RGyBnTHsH#t&3#e | RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB",
+            .want_email = "police_jacuzzi9a@icloud.com",
+            .want_pass = "%RGyBnTHsH#t&3#e",
+            .want_totp = "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB",
+        },
+        .{
+            .line = "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB:%RGyBnTHsH#t&3#e:police_jacuzzi9a@icloud.com",
+            .want_email = "police_jacuzzi9a@icloud.com",
+            .want_pass = "%RGyBnTHsH#t&3#e",
+            .want_totp = "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB",
+        },
+        .{
+            .line = "Nhincaigi7979;IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ;doroliaxeetteeri@googlemail.com",
+            .want_email = "doroliaxeetteeri@googlemail.com",
+            .want_pass = "Nhincaigi7979",
+            .want_totp = "IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ",
+        },
+        .{
+            .line = "doroliaxeetteeri@googlemail.com | pass:with:colons | IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ",
+            .want_email = "doroliaxeetteeri@googlemail.com",
+            .want_pass = "pass:with:colons",
+            .want_totp = "IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ",
+        },
+        .{
+            .line = "IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ  doroliaxeetteeri@googlemail.com  Nhincaigi7979",
+            .want_email = "doroliaxeetteeri@googlemail.com",
+            .want_pass = "Nhincaigi7979",
+            .want_totp = "IPDT3XFUI2YQXYEZASEWPM22PI3GHUXZ",
+        },
+        .{
+            .line = "otpauth://totp/OpenAI:test@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OpenAI | myPass!9 | test@example.com",
+            .want_email = "test@example.com",
+            .want_pass = "myPass!9",
+            .want_totp = "otpauth://totp/OpenAI:test@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OpenAI",
+        },
+        .{
+            .line = "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB",
+            .want_email = "",
+            .want_pass = "",
+            .want_totp = "RMUIRS762J6A4CVDBXMXBRUFGOMP3EAB",
+            .require_email = false,
+        },
+    };
+
+    for (cases) |c| {
+        var parsed = try vpn.manager.parseFlexibleCredentialLineAlloc(allocator, c.line, c.require_email);
+        defer parsed.deinit(allocator);
+        try std.testing.expectEqualStrings(c.want_email, parsed.email);
+        try std.testing.expectEqualStrings(c.want_pass, parsed.password);
+        try std.testing.expectEqualStrings(c.want_totp, parsed.totp_secret);
+    }
 }
